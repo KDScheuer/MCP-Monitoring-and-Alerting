@@ -1,0 +1,5 @@
+# ntfy: messages sent, failures and connected devices. Port 9090 is LAN only; the tunnel points at port 80.
+- targets: ["192.168.0.151:9090"]
+  labels:
+    service: ntfy
+    instance: ntfy

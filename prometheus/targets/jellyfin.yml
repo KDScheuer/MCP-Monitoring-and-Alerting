@@ -1,0 +1,5 @@
+# Jellyfin: web requests and app health. It doesn't report what's playing.
+- targets: ["192.168.0.128:8096"]
+  labels:
+    service: jellyfin
+    instance: jellyfin
