@@ -35,6 +35,8 @@ services:
         condition: service_healthy
     env_file: /etc/sre/grafana.env
     environment:
+      # The address people use, so links in alerts work. Traefik handles HTTPS.
+      GF_SERVER_ROOT_URL: https://grafana.kscheuer.com
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
