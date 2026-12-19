@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply new commits on main to the monitoring stack
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sre-deploy
+# NTFY_URL and NTFY_TOKEN. The "-" means it still runs without them.
+EnvironmentFile=-/etc/sre/deploy.env
+TimeoutStartSec=30min
