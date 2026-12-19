@@ -56,3 +56,16 @@ scrape_configs:
         target_label: __param_target
       - target_label: __address__
         replacement: snmp-exporter:9116
+
+  # Uptime Kuma: up/down, response time and certificate expiry for everything it monitors.
+  # It needs an API key, kept in /etc/sre/prometheus/uptimekuma_key on the LXC. The username is ignored.
+  - job_name: uptimekuma
+    basic_auth:
+      username: prometheus
+      password_file: /etc/prometheus-secrets/uptimekuma_key
+    static_configs:
+      - targets:
+          - 192.168.0.152:3001
+        labels:
+          service: uptimekuma
+          instance: uptimekuma

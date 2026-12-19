@@ -15,6 +15,8 @@ services:
       - --storage.tsdb.retention.size=8GB
     volumes:
       - ../../prometheus:/etc/prometheus:ro
+      # Keys Prometheus needs to read metrics pages that have a login
+      - /etc/sre/prometheus:/etc/prometheus-secrets:ro
       - prometheus-data:/prometheus
     ports:
       # Prometheus has no login, so only the LXC itself can reach it. Grafana uses the internal network.
