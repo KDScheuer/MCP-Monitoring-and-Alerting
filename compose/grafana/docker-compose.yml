@@ -86,6 +86,38 @@ services:
     volumes:
       - ../../snmp:/etc/sre-snmp:ro
 
+  # Our own exporter: the last backup of every LXC, and any LXC with a disk that isn't on shared storage.
+  proxmox-checks:
+    image: python:3.14.11-alpine
+    container_name: proxmox-checks
+    restart: unless-stopped
+    command: [python, -B, /app/proxmox_checks.py]
+    user: "65534:65534"
+    # The same read-only Proxmox login as pve-exporter
+    env_file: /etc/sre/pve.env
+    environment:
+      PVE_NODES: node1,node2,node3
+      PVE_CA_FILE: /etc/ssl/pve-root-ca.pem
+      BACKUP_STORAGE: pve-backups
+      # Folders on the nodes that are really on the NAS
+      SHARED_PATHS: /mnt/nas/,/mnt/pve/
+    volumes:
+      - ../../exporters/proxmox-checks:/app:ro
+      - /etc/sre/pve-root-ca.pem:/etc/ssl/pve-root-ca.pem:ro
+    extra_hosts:
+      - node1:192.168.0.101
+      - node2:192.168.0.102
+      - node3:192.168.0.103
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, wget, -qO, /dev/null, http://127.0.0.1:9700/metrics]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
 volumes:
   prometheus-data:
   grafana-data:

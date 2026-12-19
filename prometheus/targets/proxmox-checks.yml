@@ -1,0 +1,5 @@
+# Our own checks: the last backup of every LXC, and LXC disks on local storage
+- targets: ["proxmox-checks:9700"]
+  labels:
+    service: proxmox-checks
+    instance: proxmox-checks
