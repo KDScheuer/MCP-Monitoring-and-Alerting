@@ -11,6 +11,11 @@ scrape_configs:
     file_sd_configs:
       - files:
           - /etc/prometheus/targets/*.yml
+    metric_relabel_configs:
+      # AdGuard: skip the per-query detail, which is large, and the duplicate timings in milliseconds
+      - source_labels: [__name__]
+        regex: adguard_(queries_details|processing_time_milliseconds).*
+        action: drop
 
   # Proxmox. All three nodes are asked about the whole cluster, so losing one node
   # doesn't lose the data. Use "max by (id)" in queries to merge the three copies.

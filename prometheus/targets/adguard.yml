@@ -1,0 +1,5 @@
+# AdGuard: DNS queries, blocks, response times and whether protection is on
+- targets: ["192.168.0.129:9618"]
+  labels:
+    service: adguard
+    instance: adguard

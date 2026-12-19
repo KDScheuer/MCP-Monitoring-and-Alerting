@@ -1,0 +1,26 @@
+#!/bin/bash
+# Saves the AdGuard password for the exporter, then starts it. Goes to /usr/local/bin on the adguard LXC.
+# It tries the password once first: AdGuard blocks an address for 15 minutes after 5 wrong ones.
+set -euo pipefail
+FILE=/etc/sre/adguard/password
+URL=${ADGUARD_URL:-http://127.0.0.1}
+source /etc/sre/adguard/username.env
+
+read -rsp "AdGuard password, then press Enter: " PW; echo
+[ -n "$PW" ] || { echo "Nothing entered, so nothing was changed."; exit 1; }
+[[ "$PW" != *,* ]] || { echo "The exporter can't use a password with a comma in it. Nothing was changed."; exit 1; }
+
+CODE=$(AG_USER=$ADGUARD_USERNAMES AG_PW=$PW python3 - "$URL" <<'PY'
+import base64, os, sys, urllib.error, urllib.request
+login = base64.b64encode(f"{os.environ['AG_USER']}:{os.environ['AG_PW']}".encode()).decode()
+req = urllib.request.Request(sys.argv[1] + "/control/status", headers={"Authorization": "Basic " + login})
+try: print(urllib.request.urlopen(req, timeout=10).status)
+except urllib.error.HTTPError as e: print(e.code)
+except Exception: print("no answer")
+PY
+)
+[ "$CODE" = 200 ] || { echo "AdGuard didn't accept that password ($CODE). Nothing was saved."; exit 1; }
+
+printf %s "$PW" > "$FILE"
+echo "Password works and is saved."
+[ -n "${SKIP_START:-}" ] || docker compose -f /opt/adguard-exporter/docker-compose.yml up -d --force-recreate

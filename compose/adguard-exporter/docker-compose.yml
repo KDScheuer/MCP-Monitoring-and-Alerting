@@ -1,0 +1,24 @@
+# AdGuard metrics for Prometheus. Runs on the adguard LXC, in /opt/adguard-exporter.
+# It's separate from AdGuard's own compose file, so changes here can't interrupt DNS.
+#
+# First start: run "adguard-exporter-login" on the LXC. It tests the password, saves it and starts this.
+name: adguard-exporter
+
+services:
+  adguard-exporter:
+    image: ghcr.io/henrywhitaker3/adguard-exporter:v1.2.3
+    container_name: adguard-exporter
+    restart: unless-stopped
+    # ADGUARD_USERNAMES, kept out of the repo because it's an email address
+    env_file: /etc/sre/adguard/username.env
+    environment:
+      ADGUARD_SERVERS: http://192.168.0.129
+      ADGUARD_PASSWORDS_FILE: /run/secrets/adguard_password
+      INTERVAL: 30s
+    volumes:
+      - /etc/sre/adguard/password:/run/secrets/adguard_password:ro
+    ports:
+      - 9618:9618
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
