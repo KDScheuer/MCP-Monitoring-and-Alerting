@@ -4,8 +4,9 @@
    reads it from all the nodes and keeps the newest result per guest. It doesn't matter which node
    a guest is on now or where HA has moved it. It reports what the jobs said: it doesn't open the
    datastore or check the files in it.
-2. Which storage each guest's disks are on, and whether every node can reach it. A guest with a
-   disk on local storage can't be started on another node if its own node fails.
+2. Which storage each guest's disks are on, and whether the data is on one node only. After a
+   failover, a guest can't use data that was only on its old node. That's fine for a cache folder
+   that exists on every node, and a problem for anything else.
 
 It uses the Proxmox API and only needs a read-only (PVEAuditor) token.
 """
@@ -65,7 +66,8 @@ def parse_disks(config, shared, shared_paths):
     """Turn a guest's config into [(disk, storage or folder, 1 if it's local)].
 
     A folder mounted from the node counts as local unless it's under one of shared_paths. Proxmox's
-    own "shared=1" on a mount is ignored: it only means "don't block moves", not that it's shared.
+    own "shared=1" on a mount isn't used: it says the folder exists on every node, so the guest can
+    move, but not that every node has the same data in it.
     """
     disks = []
     for key, value in sorted(config.items()):
@@ -151,7 +153,7 @@ class Collector:
             for i, name in sorted(guests.items()):
                 if (v := value(i)) is not None:
                     out.append(f'{metric}{{id="{i}",name="{name}",storage="{self.storage}"}} {v:.0f}')
-        out += ["# HELP guest_disk_local 1 if this disk is on storage that only one node can reach.", "# TYPE guest_disk_local gauge"]
+        out += ["# HELP guest_disk_local 1 if the data on this disk is only on one node.", "# TYPE guest_disk_local gauge"]
         for i, name in sorted(guests.items()):
             for disk, storage, local in self.disks.get(i, []):
                 out.append(f'guest_disk_local{{id="{i}",name="{name}",disk="{disk}",storage="{storage}"}} {local}')
