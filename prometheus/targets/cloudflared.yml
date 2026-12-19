@@ -1,0 +1,5 @@
+# Cloudflare Tunnel: connection health and total public traffic (cloudflared doesn't split it by site)
+- targets: ["192.168.0.146:20241"]
+  labels:
+    service: cloudflared
+    instance: cloudflared
