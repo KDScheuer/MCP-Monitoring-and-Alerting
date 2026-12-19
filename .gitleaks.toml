@@ -1,0 +1,41 @@
+# What counts as a secret in this repo.
+# Starts from gitleaks' built-in rules (API keys, private keys, tokens) and adds a few of our own.
+# Private IPs are allowed on purpose.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "email-address"
+description = "Email address"
+regex = '''(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b'''
+keywords = ["@"]
+[[rules.allowlists]]
+regexes = ['''(?i)@(?:[a-z0-9-]+\.)*example\.(?:com|org)$''', '''(?i)@users\.noreply\.github\.com$''', '''(?i)^git@github\.com$''']
+
+[[rules]]
+id = "healthchecks-ping-url"
+description = "Healthchecks.io ping URL (anyone holding it can fake a healthy ping)"
+regex = '''hc-ping\.com/[A-Za-z0-9_-]{16,}'''
+keywords = ["hc-ping.com"]
+
+[[rules]]
+id = "ntfy-token"
+description = "ntfy access token"
+regex = '''\btk_[a-z0-9]{29}\b'''
+keywords = ["tk_"]
+
+[[rules]]
+id = "proxmox-api-token"
+description = "Proxmox API token"
+regex = '''(?i)[a-z0-9._-]+@(?:pam|pve)![a-z0-9._-]+[=:\s"']+[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'''
+keywords = ["@pam!", "@pve!"]
+
+# Catches short, human-style passwords that the built-in rules miss.
+# Values starting with $ (variables), < or { (placeholders) and / (file paths) are fine.
+[[rules]]
+id = "literal-password"
+description = "Password or token written directly in a config file"
+regex = '''(?i)(?:password|passwd|secret|token|api_?key|community)["']?[ \t]*[:=][ \t]*["']?([^\s"'#,$<{/][^\s"'#,]{5,})'''
+path = '''(?i)\.(?:ya?ml|env|example|toml|ini|conf|cfg|json|sh|alloy)$'''
+keywords = ["password", "passwd", "secret", "token", "apikey", "api_key", "community"]

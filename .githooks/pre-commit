@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Runs before every commit. Scans only what is about to be committed and stops the commit on a hit.
+# Turn on once per clone:  git config core.hooksPath .githooks
+set -euo pipefail
+
+if ! command -v gitleaks >/dev/null; then
+  echo "gitleaks is not installed, so this commit can't be checked. Commit blocked." >&2
+  echo "Get it from https://github.com/gitleaks/gitleaks/releases" >&2
+  exit 1
+fi
+
+gitleaks git --pre-commit --staged --redact --verbose --no-banner

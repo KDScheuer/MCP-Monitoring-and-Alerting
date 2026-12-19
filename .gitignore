@@ -1,0 +1,17 @@
+# Secrets: real values live in /etc/sre/ on each LXC, never in this repo
+.env
+*.env
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Local files
+__pycache__/
+.venv/
+logs/
+
+# Planning Docs
+notes.md
+todo.md
+plan.md
