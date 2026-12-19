@@ -1,0 +1,10 @@
+# Loads every dashboard in grafana/dashboards. To change one, change its file: edits in the browser can't be saved.
+apiVersion: 1
+
+providers:
+  - name: files
+    type: file
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards
