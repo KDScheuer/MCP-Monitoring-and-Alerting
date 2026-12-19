@@ -1,0 +1,7 @@
+# node_exporter options for the Proxmox nodes.
+# Goes to /etc/default/prometheus-node-exporter on node1, node2 and node3.
+#
+# - Skip the virtual network cards Proxmox makes for each LXC. Proxmox already reports LXC traffic.
+# - Report systemd services only (to spot failed ones), not every mount, slice and device.
+# - Skip ZFS, which these nodes don't use.
+ARGS="--collector.netdev.device-exclude=^(veth|fwbr|fwln|fwpr|tap) --collector.netclass.ignored-devices=^(veth|fwbr|fwln|fwpr|tap) --collector.systemd.unit-include=.+[.]service --no-collector.zfs"

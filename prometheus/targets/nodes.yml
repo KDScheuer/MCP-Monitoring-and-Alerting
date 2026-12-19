@@ -1,0 +1,15 @@
+# The Proxmox hosts themselves (node_exporter): temperatures, disk activity, network, failed services
+- targets: ["192.168.0.101:9100"]
+  labels:
+    service: node
+    instance: node1
+
+- targets: ["192.168.0.102:9100"]
+  labels:
+    service: node
+    instance: node2
+
+- targets: ["192.168.0.103:9100"]
+  labels:
+    service: node
+    instance: node3
