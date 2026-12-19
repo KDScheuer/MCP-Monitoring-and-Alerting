@@ -1,0 +1,8 @@
+# The monitoring stack watching itself
+- targets: ["localhost:9090"]
+  labels:
+    service: prometheus
+
+- targets: ["grafana:3000"]
+  labels:
+    service: grafana

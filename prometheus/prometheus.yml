@@ -1,0 +1,13 @@
+# What Prometheus collects, and how often.
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+scrape_configs:
+  # Anything with a normal metrics page. To add one, add a file or entry in targets/.
+  # Prometheus picks up changes there by itself, with no restart.
+  - job_name: services
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/targets/*.yml
