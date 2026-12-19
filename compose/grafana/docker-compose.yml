@@ -52,6 +52,38 @@ services:
       retries: 5
       start_period: 60s
 
+  # Asks the Proxmox API for node, LXC, storage and backup status, and turns it into metrics.
+  pve-exporter:
+    image: prompve/prometheus-pve-exporter:3.12.0
+    container_name: pve-exporter
+    restart: unless-stopped
+    env_file: /etc/sre/pve.env
+    environment:
+      # Check the nodes' certificates against the cluster's own CA
+      PVE_VERIFY_SSL: "true"
+      REQUESTS_CA_BUNDLE: /etc/ssl/pve-root-ca.pem
+    volumes:
+      - /etc/sre/pve-root-ca.pem:/etc/ssl/pve-root-ca.pem:ro
+    extra_hosts:
+      # The nodes' certificates are valid for these names, not their IPs
+      - node1:192.168.0.101
+      - node2:192.168.0.102
+      - node3:192.168.0.103
+
+  # Asks the Synology NAS for its health over SNMP, and turns the answers into metrics.
+  snmp-exporter:
+    image: prom/snmp-exporter:v0.31.0
+    container_name: snmp-exporter
+    restart: unless-stopped
+    env_file: /etc/sre/snmp.env
+    command:
+      # The first file ships with the image and knows what Synology's readings mean
+      - --config.file=/etc/snmp_exporter/snmp.yml
+      - --config.file=/etc/sre-snmp/auth.yml
+      - --config.expand-environment-variables
+    volumes:
+      - ../../snmp:/etc/sre-snmp:ro
+
 volumes:
   prometheus-data:
   grafana-data:

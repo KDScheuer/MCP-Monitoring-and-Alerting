@@ -11,3 +11,48 @@ scrape_configs:
     file_sd_configs:
       - files:
           - /etc/prometheus/targets/*.yml
+
+  # Proxmox. All three nodes are asked about the whole cluster, so losing one node
+  # doesn't lose the data. Use "max by (id)" in queries to merge the three copies.
+  - job_name: proxmox
+    scrape_interval: 60s
+    scrape_timeout: 30s
+    metrics_path: /pve
+    params:
+      cluster: ["1"]
+      node: ["0"]
+    static_configs:
+      - targets:
+          - node1
+          - node2
+          - node3
+        labels:
+          service: proxmox
+    relabel_configs:
+      # The name above is the node to ask about (IPs are in docker-compose.yml). The request itself goes to the exporter.
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: pve-exporter:9221
+
+  # Synology NAS: volumes, RAID, disks, temperature, CPU, memory and network.
+  - job_name: nas
+    scrape_interval: 60s
+    scrape_timeout: 45s
+    metrics_path: /snmp
+    params:
+      auth: [nas]
+      module: [synology, if_mib]
+    static_configs:
+      - targets:
+          - 192.168.0.201
+        labels:
+          service: nas
+          instance: nas
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - target_label: __address__
+        replacement: snmp-exporter:9116

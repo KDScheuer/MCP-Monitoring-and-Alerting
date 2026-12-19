@@ -1,0 +1,9 @@
+# How snmp_exporter logs in to the NAS. The values come from /etc/sre/snmp.env on the LXC.
+# DSM is set to SNMPv3 with MD5 and no encryption: the password is never sent in the clear, but the readings are.
+auths:
+  nas:
+    version: 3
+    security_level: authNoPriv
+    auth_protocol: MD5
+    username: ${SNMP_USER}
+    password: ${SNMP_AUTH_PASSWORD}
