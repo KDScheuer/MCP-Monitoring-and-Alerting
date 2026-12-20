@@ -1,0 +1,60 @@
+# Where alerts go, and what the messages look like.
+# NTFY_URL is set in the compose file. ALERTS_NTFY_TOKEN comes from /etc/sre/grafana.env and can only send.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: phone
+    receivers:
+      - uid: phone
+        type: webhook
+        settings:
+          url: $NTFY_URL
+          httpMethod: POST
+          authorization_scheme: Bearer
+          authorization_credentials: $ALERTS_NTFY_TOKEN
+          payload:
+            template: '{{ template "ntfy" . }}'
+            vars:
+              topic: homelab-alerts
+              link: https://grafana.kscheuer.com/d/overview
+
+policies:
+  # Anything without a severity also ends up here, so a mistake in a rule is noisy instead of silent.
+  - orgId: 1
+    receiver: phone
+    # One message per area, so a NAS failure doesn't send one for every symptom
+    group_by: [area]
+    group_wait: 30s
+    group_interval: 5m
+    # A reminder if it's still broken after 5 days
+    repeat_interval: 5d
+    routes:
+      - receiver: phone
+        object_matchers: [[severity, '=', warning]]
+        mute_time_intervals: [until-the-8am-summary-exists]
+
+muteTimes:
+  - orgId: 1
+    name: until-the-8am-summary-exists
+    time_intervals:
+      - times: [{start_time: '00:00', end_time: '24:00'}]
+
+templates:
+  - orgId: 1
+    name: ntfy
+    template: |
+      {{ define "ntfy" -}}
+      {{- $title := "" }}{{ $text := "" }}{{ $priority := 5 }}{{ $icon := "rotating_light" -}}
+      {{- $firing := len .Alerts.Firing }}{{ $gap := "" -}}
+      {{- if eq $firing 0 }}{{ $priority = 3 }}{{ $icon = "white_check_mark" }}{{ end -}}
+      {{- range .Alerts.Firing -}}
+        {{- if eq $firing 1 }}{{ $title = .Annotations.summary }}{{ $text = .Annotations.description -}}
+        {{- else }}{{ $text = printf "%s%s%s. %s" $text $gap .Annotations.summary .Annotations.description }}{{ end -}}
+        {{- $gap = "\n\n" -}}
+      {{- end -}}
+      {{- if gt $firing 1 }}{{ $title = printf "%s: %d problems" .GroupLabels.area $firing }}{{ end -}}
+      {{- if eq $firing 0 }}{{ $title = printf "%s: back to normal" .GroupLabels.area }}{{ end -}}
+      {{- range .Alerts.Resolved }}{{ $text = printf "%s%sCleared: %s" $text $gap .Annotations.summary }}{{ $gap = "\n" }}{{ end -}}
+      {{- coll.Dict "topic" .Vars.topic "title" $title "message" $text "priority" $priority "tags" (coll.Slice $icon) "click" .Vars.link | data.ToJSON -}}
+      {{- end }}

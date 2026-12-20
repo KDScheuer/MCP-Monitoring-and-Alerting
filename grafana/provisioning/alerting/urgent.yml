@@ -1,0 +1,221 @@
+# Urgent alerts: these go straight to the phone, so keep this list short.
+# Only data at risk, or something the family or the business uses being down.
+#
+# In every rule, A is the question asked and B is the limit. C, if there is one, is only for the message text.
+# KeepLast means "no answer" changes nothing: it's neither a problem nor a recovery.
+# Deleting a rule here doesn't remove it from Grafana. Its uid also has to go under deleteRules.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: Urgent
+    folder: Homelab
+    interval: 1m
+    rules:
+      # 2 = repairing, 11 = degraded, 12 = crashed. Other codes are planned work, such as adding space.
+      # Each state is its own alert, so going from degraded to crashed sends a new message. "for" has to stay 0:
+      # with a delay, the old state would clear before the new one starts, and that looks like good news.
+      - uid: nas-raid
+        title: NAS RAID problem
+        condition: B
+        for: 0s
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: NAS}
+        annotations:
+          summary: '{{ $labels.raidName }} on the NAS {{ $labels.state }}'
+          description: '{{ if eq $labels.state "has crashed" }}It can only be read now. Copy anything important off it.{{ else if eq $labels.state "is rebuilding" }}Until it finishes, another disk failing could lose data.{{ else }}A disk has failed. Everything still works, but another failure could lose data.{{ end }}'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                max by (raidName, state) (
+                  label_replace(raidStatus == bool 2, "state", "is rebuilding", "", "")
+                  or label_replace(raidStatus == bool 11, "state", "is degraded", "", "")
+                  or label_replace(raidStatus == bool 12, "state", "has crashed", "", "")
+                )
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0]}}]
+
+      - uid: nas-disk
+        title: NAS disk failing
+        condition: B
+        for: 1m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: NAS}
+        annotations:
+          summary: '{{ $labels.diskID }} in the NAS is failing'
+          description: 'The NAS no longer calls this disk healthy. Plan to replace it.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (diskID) ((diskStatus > bool 3) + (diskHealthStatus > bool 1))
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0]}}]
+
+      - uid: nas-hardware
+        title: NAS hardware failure
+        condition: B
+        for: 2m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: NAS}
+        annotations:
+          summary: 'The NAS reports a failed {{ $labels.part }}'
+          description: 'Open DSM to see the details.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                max by (part) (
+                  label_replace(systemStatus, "part", "volume", "", "")
+                  or label_replace(powerStatus, "part", "power supply", "", "")
+                  or label_replace(systemFanStatus, "part", "system fan", "", "")
+                  or label_replace(cpuFanStatus, "part", "CPU fan", "", "")
+                )
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [1]}}]
+
+      # Compared with the lowest count in the last 7 days, so it clears after 7 days with no new ones.
+      # Old bad sectors don't count: Disk 3 has had 16 for a long time.
+      - uid: nas-bad-sectors
+        title: NAS disk has new bad sectors
+        condition: B
+        for: 1m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: NAS}
+        annotations:
+          summary: '{{ $labels.diskID }} in the NAS has new bad sectors'
+          description: '{{ $values.A.Value }} new, {{ $values.C.Value }} in total. If it keeps growing, replace the disk.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (diskID) (diskBadSector - min_over_time(diskBadSector[7d]))
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0]}}]
+          - refId: C
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: C
+              instant: true
+              expr: max by (diskID) (diskBadSector)
+
+      # Starts at 55 °C and clears below 50 °C, so it can't go back and forth around one number.
+      - uid: nas-disk-hot
+        title: NAS disk too hot
+        condition: B
+        for: 10m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: NAS}
+        annotations:
+          summary: '{{ $labels.diskID }} in the NAS is too hot'
+          description: 'It''s at {{ $values.A.Value }} °C. Check the fans and the airflow around the NAS.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (diskID) (diskTemperature)
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [54]}, unloadEvaluator: {type: lt, params: [50]}}]
+
+      # Not Storage Pool 1, which always reads as full.
+      - uid: nas-volume-full
+        title: NAS volume nearly full
+        condition: B
+        for: 15m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: NAS}
+        annotations:
+          summary: 'The NAS is nearly full'
+          description: 'Volume 1 is {{ humanizePercentage $values.A.Value }} full. Every LXC runs from it, so they stop working if it fills up.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: 1 - max(raidFreeSize{raidName="Volume 1"}) / max(raidTotalSize{raidName="Volume 1"})
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0.85]}, unloadEvaluator: {type: lt, params: [0.83]}}]
+
+      # The cluster's own view. Uptime Kuma checks the nodes too, but it can't send anything if the node it runs on goes down.
+      - uid: node-down
+        title: Proxmox node down
+        condition: B
+        for: 2m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: Proxmox}
+        annotations:
+          summary: '{{ $labels.node }} is down'
+          description: 'The other nodes have lost contact with it. Its LXCs should restart on them within a few minutes.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (node) (label_replace(pve_up{id=~"node/.*"}, "node", "$1", "id", "node/(.*)"))
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1]}}]

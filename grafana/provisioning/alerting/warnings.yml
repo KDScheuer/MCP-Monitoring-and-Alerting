@@ -1,0 +1,142 @@
+# Warnings: worth knowing, but they can wait. They'll be in the 8am summary.
+# Until the summary is built they only show in Grafana, under Alerting.
+# urgent.yml explains how the rules are laid out.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: Warnings
+    folder: Homelab
+    interval: 1m
+    rules:
+      # Backups run on Sundays. A new LXC shows up here until its first one.
+      - uid: backup-old
+        title: No recent backup
+        condition: B
+        for: 10m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: Backups}
+        annotations:
+          summary: '{{ $labels.name }} has no good backup from the last 8 days'
+          description: '{{ if gt $values.A.Value 1000.0 }}It has never been backed up.{{ else }}The last good one was {{ printf "%.0f" $values.A.Value }} days ago.{{ end }}'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (name) ((time() - backup_last_success_timestamp_seconds) / 86400)
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [8]}}]
+
+      - uid: backup-failed
+        title: Last backup failed
+        condition: B
+        for: 10m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: Backups}
+        annotations:
+          summary: 'The last backup of {{ $labels.name }} failed'
+          description: 'See the task history in Proxmox for the reason.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: min by (name) (backup_last_run_success)
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1]}}]
+
+      # tdarr is the one exception: its cache folder exists on every node.
+      - uid: lxc-local-disk
+        title: LXC disk on local storage
+        condition: B
+        for: 30m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: Proxmox}
+        annotations:
+          summary: '{{ $labels.name }} has a disk on local storage'
+          description: '{{ $labels.disk }} is on {{ $labels.storage }}, so the LXC can''t move if its node fails.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (name, disk, storage) (guest_disk_local{name!="tdarr"})
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0]}}]
+
+      - uid: memory-high
+        title: Memory nearly full
+        condition: B
+        for: 15m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: Proxmox}
+        annotations:
+          summary: '{{ $labels.name }} is nearly out of memory'
+          description: 'It''s using {{ humanizePercentage $values.A.Value }} of its memory.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (name) (label_replace(pve_memory_usage_bytes / pve_memory_size_bytes * on (id, instance) group_left (name) pve_guest_info or pve_memory_usage_bytes{id=~"node/.*"} / pve_memory_size_bytes, "name", "$1", "id", "node/(.*)"))
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0.9]}, unloadEvaluator: {type: lt, params: [0.85]}}]
+
+      - uid: source-down
+        title: Metrics source down
+        condition: B
+        for: 10m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: Monitoring}
+        annotations:
+          summary: 'No metrics from {{ $labels.service }} on {{ $labels.instance }}'
+          description: 'Problems there can''t be seen until it answers again.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: min by (service, instance) (up)
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1]}}]
