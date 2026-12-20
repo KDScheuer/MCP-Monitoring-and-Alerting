@@ -42,6 +42,12 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
+      # Where alerts are sent. The LAN address, so they still arrive when the internet or the tunnel is down.
+      NTFY_URL: http://192.168.0.151
+      # Check all alert rules at the same moment, so problems with one cause arrive as one message
+      GF_UNIFIED_ALERTING_DISABLE_JITTER: "true"
+      # Report a cleared alert once. The default repeats it for 15 minutes, which sends extra messages.
+      GF_UNIFIED_ALERTING_RESOLVED_ALERT_RETENTION: "0s"
     volumes:
       - ../../grafana/provisioning:/etc/grafana/provisioning:ro
       - ../../grafana/dashboards:/etc/grafana/dashboards:ro

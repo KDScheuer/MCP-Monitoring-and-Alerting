@@ -362,7 +362,7 @@
       "id": 6,
       "type": "stat",
       "title": "NAS problems",
-      "description": "RAID, disk, system or power states that the NAS doesn't call normal",
+      "description": "Failing disks, fans or power supplies, and a RAID that is degraded, crashed or rebuilding. Planned RAID work doesn't count.",
       "gridPos": {
         "x": 0,
         "y": 4,
@@ -380,7 +380,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(raidStatus != bool 1) + sum(diskStatus != bool 1) + sum(systemStatus != bool 1) + sum(powerStatus != bool 1)",
+          "expr": "sum((raidStatus == bool 2) + (raidStatus == bool 11) + (raidStatus == bool 12)) + sum((diskStatus > bool 3) + (diskHealthStatus > bool 1)) + sum(systemStatus > bool 1) + sum(powerStatus > bool 1) + sum(systemFanStatus > bool 1) + sum(cpuFanStatus > bool 1)",
           "legendFormat": "__auto",
           "instant": true,
           "range": false,
