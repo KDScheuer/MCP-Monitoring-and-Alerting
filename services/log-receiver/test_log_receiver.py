@@ -1,6 +1,9 @@
 """Run with: python3 -m unittest discover services/log-receiver"""
 import collections
 import http.client
+import io
+import socket
+import time
 import ipaddress
 import json
 import struct
@@ -8,7 +11,8 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from log_receiver import BadInput, ExportParser, Loki, Stats, handler, mask, problems, to_loki
+from log_receiver import (BadInput, ExportParser, Loki, Stats, SyslogQueue, from_syslog, handler, mask, problems,
+                          syslog_frames, syslog_servers, to_loki)
 
 
 def field(name, value):
@@ -217,6 +221,103 @@ class FakeLoki:
 
     def lines(self):
         return [(s["stream"]["host"], v[1]) for s in self.streams for v in s["values"]]
+
+
+class SyslogParsing(unittest.TestCase):
+    NOW = 1797872400.0  # 2026-12-21 10:00 in Boise
+
+    def test_rfc5424_with_structured_data(self):
+        labels, ts, line = from_syslog(b'<14>1 2026-12-21T09:59:58-07:00 KS-NAS Connection 123 - [meta x="a\\]b"] '
+                                       b'\xef\xbb\xbfUser [admin] logged in from [192.168.0.31] via [DSM].', "192.168.0.201", now=self.NOW)
+        self.assertEqual(labels, {"source": "syslog", "host": "ks-nas", "service_name": "connection", "level": "info"})
+        self.assertEqual((ts, line), ("1797872398000000000", "User [admin] logged in from [192.168.0.31] via [DSM]."))
+
+    def test_rfc5424_with_a_wrong_clock_uses_the_time_it_arrived(self):
+        _, ts, _ = from_syslog(b"<11>1 2019-01-01T00:00:00Z NAS System - - - disk 3 is failing", "x", now=self.NOW)
+        self.assertEqual(ts, "1797872400000000000")
+
+    def test_rfc3164(self):
+        labels, ts, line = from_syslog(b"<11>Dec 21 09:59:58 KS-NAS synoscgi[4321]: login failed password=abc\n", "x", now=self.NOW)
+        self.assertEqual(labels, {"source": "syslog", "host": "ks-nas", "service_name": "synoscgi", "level": "error"})
+        self.assertEqual((ts, line), ("1797872400000000000", "login failed password=<hidden>"))
+        labels, _, line = from_syslog(b"<13>Dec  1 09:59:58 kernel: md2: resync done", "192.168.0.201", now=self.NOW)
+        self.assertEqual((labels["host"], labels["service_name"], line), ("192.168.0.201", "kernel", "md2: resync done"))
+
+    def test_odd_messages(self):
+        labels, _, line = from_syslog(b"<30>just some text", "192.168.0.201", now=self.NOW)
+        self.assertEqual((labels["service_name"], labels["level"], line), ("unknown", "info", "just some text"))
+        self.assertEqual(from_syslog(b"no header at all", "nas", now=self.NOW)[2], "no header at all")
+        self.assertIsNone(from_syslog(b"<14>1 2026-12-21T09:59:58Z NAS app - - -", "x", now=self.NOW))
+        self.assertEqual(from_syslog(b"<999>text", "x", now=self.NOW)[0]["level"], "unknown")
+
+    def test_tcp_framing(self):
+        two = b"<14>two\nok\n"  # a message with a newline in it, so only its length says where it ends
+        stream = io.BufferedReader(io.BytesIO(b"<14>one\n" + str(len(two)).encode() + b" " + two + b"<14>three\r\n\n2026 starts with a number\n"
+                                              + b"<14>" + b"x" * 70000 + b"\n<14>after\n"))
+        got = list(syslog_frames(stream))
+        self.assertEqual([g[:20] for g in got], [b"<14>one\n", b"<14>two\nok\n", b"<14>three\r\n",
+                                                 b"2026 starts with a n", b"<14>" + b"x" * 16, b"<14>after\n"])
+
+
+class Syslog(unittest.TestCase):
+    def setUp(self):
+        self.loki, self.stats = FakeLoki(), Stats()
+        self.queue = SyslogQueue(Loki(self.loki.url, self.stats), self.stats, limit=5)
+        self.tcp, self.udp = syslog_servers(0, [ipaddress.ip_network("127.0.0.0/8")], self.queue, self.stats)
+        for server in (self.tcp, self.udp):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        for server in (self.tcp, self.udp, self.loki.server):
+            server.shutdown()
+            server.server_close()
+
+    def wait_for(self, n):
+        for _ in range(100):
+            if len(self.queue.waiting) >= n:
+                return
+            time.sleep(0.02)
+        self.fail(f"only {len(self.queue.waiting)} lines arrived")
+
+    def test_tcp_and_udp_reach_loki(self):
+        with socket.create_connection(self.tcp.server_address, timeout=5) as c:
+            counted = b"<14>Dec 21 10:00:00 nas app: x"
+            c.sendall(b"<14>Dec 21 10:00:00 nas app: over tcp\n" + str(len(counted)).encode() + b" " + counted)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.sendto(b"<14>Dec 21 10:00:00 nas app: over udp with token=abc", self.udp.server_address)
+        self.wait_for(3)
+        self.assertTrue(self.queue.flush())
+        self.assertEqual(sorted(line for _, line in self.loki.lines()), ["over tcp", "over udp with token=<hidden>", "x"])
+        self.assertIn('log_receiver_lines_total{host="nas"} 3', self.stats.render())
+        self.assertIn('log_receiver_hidden_lines_total{rule="named-field"} 1', self.stats.render())
+
+    def test_lines_wait_while_loki_is_down(self):
+        for i in range(7):
+            self.queue.add(f"<14>Dec 21 10:00:00 nas app: line {i}".encode(), "127.0.0.1")
+        self.loki.answer = 503
+        self.assertFalse(self.queue.flush())
+        self.assertEqual(len(self.queue.waiting), 5)  # the limit is 5 here, so the 2 oldest were dropped
+        self.loki.answer = 204
+        self.assertTrue(self.queue.flush())
+        self.assertEqual(sorted(line for _, line in self.loki.lines()), [f"line {i}" for i in range(2, 7)])
+        metrics = self.stats.render()
+        self.assertIn("log_receiver_syslog_dropped_total 2", metrics)
+        self.assertIn("log_receiver_loki_errors_total 1", metrics)
+
+    def test_only_allowed_senders(self):
+        tcp, udp = syslog_servers(0, [ipaddress.ip_network("192.168.0.201/32")], self.queue, self.stats)
+        threading.Thread(target=udp.serve_forever, daemon=True).start()
+        self.addCleanup(udp.server_close)
+        self.addCleanup(udp.shutdown)
+        tcp.server_close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.sendto(b"<14>nope", udp.server_address)
+        for _ in range(100):
+            if "log_receiver_turned_away_total 1" in self.stats.render():
+                break
+            time.sleep(0.02)
+        self.assertIn("log_receiver_turned_away_total 1", self.stats.render())
+        self.assertEqual(len(self.queue.waiting), 0)
 
 
 class Receiving(unittest.TestCase):
