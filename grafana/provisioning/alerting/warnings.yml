@@ -1,5 +1,4 @@
-# Warnings: worth knowing, but they can wait. They'll be in the 8am summary.
-# Until the summary is built they only show in Grafana, under Alerting.
+# Warnings: worth knowing, but they can wait. They go to the alert log and reach you in the 8am summary.
 # urgent.yml explains how the rules are laid out.
 apiVersion: 1
 
@@ -140,3 +139,32 @@ groups:
               type: threshold
               expression: A
               conditions: [{evaluator: {type: lt, params: [1]}}]
+
+      # A machine that stopped sending logs. Even quiet machines log something every few hours (timers,
+      # cron), so 6 hours of nothing means its sender or the network is broken. max_over_time keeps the
+      # last known time across a restart of the log receiver, which forgets it.
+      - uid: logs-stopped
+        title: Machine stopped sending logs
+        condition: B
+        for: 0s
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: Monitoring}
+        annotations:
+          summary: '{{ $labels.host }} has sent no logs for {{ printf "%.0f" $values.A.Value }} hours'
+          description: 'Its problems won''t show in the logs. On it, check: systemctl status systemd-journal-upload'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: (time() - max by (host) (max_over_time(log_receiver_last_line_timestamp_seconds[3d]))) / 3600
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [6]}}]
