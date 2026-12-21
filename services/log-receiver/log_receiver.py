@@ -10,7 +10,8 @@ Why not systemd-journal-remote and Alloy: they save the lines in one journal fil
 several of those files live skips lines that arrive a few seconds late (todo 6.3).
 
 Each line gets these labels: host, service_name, level, container (Docker only) and source="journal".
-GET /metrics shows how many lines came from each host, for Prometheus.
+GET /metrics shows how many lines came from each host and service, and how many look like a problem
+(PROBLEMS), for Prometheus. The 8am summary compares those counts with their usual level (todo 6.10).
 
 Secrets and personal details are hidden before anything is stored (see MASKS). The logs are read later by
 MCP tools that send them to the Claude API, so what isn't stored can't leak from there.
@@ -92,6 +93,34 @@ MASKS = [
     # The part before the @, so the domain is still there to see which mail server something was about
     ("email", re.compile(r"\b([A-Za-z0-9._%+-]+)@((?:[A-Za-z0-9-]+\.)+([A-Za-z]{2,}))\b"), hide_email),
 ]
+
+
+# Kinds of problem line, counted per host and service so a jump stands out against that service's normal.
+# A line can be more than one kind. The patterns run on the masked line.
+PROBLEMS = [
+    ("error", re.compile(r"(?i)\b(?:error|errors|err|fatal|panic|exception|traceback|critical|failed|failure)\b")),
+    # "timed out", "i/o timeout", but not settings like timeout=30
+    ("timeout", re.compile(r"(?i)\btimed out\b|\btime-?out\b(?![ \t]*[=:]|[\"'][ \t]*:)|deadline exceeded|ETIMEDOUT")),
+    ("refused", re.compile(r"(?i)connection refused|ECONNREFUSED|refused to connect")),
+    ("dns", re.compile(r"(?i)no such host|NXDOMAIN|SERVFAIL|name resolution|ENOTFOUND|EAI_AGAIN|could not resolve")),
+    ("memory", re.compile(r"(?i)out of memory|\boom[-_ ]?kill|killed process|cannot allocate memory|ENOMEM")),
+    ("disk", re.compile(r"(?i)no space left|disk full|ENOSPC|quota exceeded|read-only file system")),
+    ("permission", re.compile(r"(?i)permission denied|access denied|EACCES|operation not permitted|unauthori[sz]ed|"
+                              r"forbidden|authentication fail|failed password|invalid (?:user|password|credentials)")),
+    # A web server answering with an error of its own: "GET / HTTP/1.1" 502, or status=503
+    ("http_5xx", re.compile(r"HTTP/[0-9.]+\"? 5[0-9][0-9]\b|\bstatus=5[0-9][0-9]\b")),
+]
+SYSTEM_ERROR = {"emergency", "alert", "critical", "error"}
+MAX_SERIES = 5000  # per counter. Past this, new services count as "other", so a flood of odd names can't swamp Prometheus
+
+
+def problems(labels, line):
+    """The kinds of problem a stored line is about."""
+    kinds = [name for name, pattern in PROBLEMS if pattern.search(line)]
+    # The system log's own level is reliable outside Docker. Docker marks all of stderr as an error, so not there.
+    if "error" not in kinds and "container" not in labels and labels["level"] in SYSTEM_ERROR:
+        kinds.insert(0, "error")
+    return kinds
 
 
 def mask(line, found=None):
@@ -242,13 +271,24 @@ class Stats:
         self.lock = threading.Lock()
         self.lines, self.last, self.other = {}, {}, {"refused": 0, "loki_errors": 0, "bad_requests": 0, "turned_away": 0}
         self.hidden = {name: 0 for name, _, _ in MASKS}
+        self.by_service, self.problems = {}, {}  # (host, service, level or kind) -> lines
 
     def received(self, lines):
         with self.lock:
-            for labels, ts, _ in lines:
+            for labels, ts, line in lines:
                 host = labels["host"]
                 self.lines[host] = self.lines.get(host, 0) + 1
                 self.last[host] = max(self.last.get(host, 0), int(ts) / 1e9)
+                self.count(self.by_service, host, labels["service_name"], labels["level"])
+                for kind in problems(labels, line):
+                    self.count(self.problems, host, labels["service_name"], kind)
+
+    @staticmethod
+    def count(counter, host, service, what):
+        key = (host, service, what)
+        if key not in counter and len(counter) >= MAX_SERIES:
+            key = (host, "other", what)
+        counter[key] = counter.get(key, 0) + 1
 
     def masked(self, found):
         with self.lock:
@@ -273,6 +313,16 @@ class Stats:
                      "loki_errors": "Requests answered 503 because Loki couldn't be reached. The sender tries again.",
                      "bad_requests": "Requests that weren't in the journal export format.",
                      "turned_away": "Requests from addresses that aren't allowed."}
+            out += ["# HELP log_receiver_service_lines_total Log lines stored, by host, service and level. "
+                    "Docker marks everything on stderr as error, so level is a hint for containers.",
+                    "# TYPE log_receiver_service_lines_total counter"]
+            out += [f'log_receiver_service_lines_total{{host="{esc(h)}",service="{esc(sv)}",level="{lv}"}} {n}'
+                    for (h, sv, lv), n in sorted(self.by_service.items())]
+            out += ["# HELP log_receiver_problem_lines_total Log lines that look like a problem, by host, service and kind "
+                    "(error, timeout, refused, dns, memory, disk, permission, http_5xx). A line can be several kinds.",
+                    "# TYPE log_receiver_problem_lines_total counter"]
+            out += [f'log_receiver_problem_lines_total{{host="{esc(h)}",service="{esc(sv)}",kind="{k}"}} {n}'
+                    for (h, sv, k), n in sorted(self.problems.items())]
             out += ["# HELP log_receiver_hidden_lines_total Lines with a secret or personal detail hidden, by the rule that found it.",
                     "# TYPE log_receiver_hidden_lines_total counter"]
             out += [f'log_receiver_hidden_lines_total{{rule="{name}"}} {n}' for name, n in self.hidden.items()]
