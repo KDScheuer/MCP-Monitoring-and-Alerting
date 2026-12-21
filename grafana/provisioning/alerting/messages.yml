@@ -1,5 +1,7 @@
 # Where alerts go, and what the messages look like.
-# NTFY_URL is set in the compose file. ALERTS_NTFY_TOKEN comes from /etc/sre/grafana.env and can only send.
+# Every alert goes into the alert log, which sends the 8am summary. Urgent ones also go straight to the phone.
+# NTFY_URL is set in the compose file. ALERTS_NTFY_TOKEN and ALERT_LOG_WRITE_TOKEN come from
+# /etc/sre/grafana.env, and can only send.
 apiVersion: 1
 
 contactPoints:
@@ -18,6 +20,16 @@ contactPoints:
             vars:
               topic: homelab-alerts
               link: https://grafana.kscheuer.com/d/overview
+  - orgId: 1
+    name: alert-log
+    receivers:
+      - uid: alert-log
+        type: webhook
+        settings:
+          url: http://alert-log:9800/grafana
+          httpMethod: POST
+          authorization_scheme: Bearer
+          authorization_credentials: $ALERT_LOG_WRITE_TOKEN
 
 policies:
   # Anything without a severity also ends up here, so a mistake in a rule is noisy instead of silent.
@@ -29,16 +41,31 @@ policies:
     group_interval: 5m
     # A reminder if it's still broken after 5 days
     repeat_interval: 5d
+    # Checked from the top. Without `continue`, the first one that matches is the only one used.
     routes:
-      - receiver: phone
+      # Warnings only go into the log, and reach you in the 8am summary
+      # One message per alert ('...' means every label), sent quickly. Active ones are sent again
+      # every hour, so the log catches up if it was down when they started.
+      - receiver: alert-log
         object_matchers: [[severity, '=', warning]]
-        mute_time_intervals: [until-the-8am-summary-exists]
+        group_by: ['...']
+        group_wait: 10s
+        group_interval: 1m
+        repeat_interval: 1h
+      # Everything else goes into the log the same way, and then on to the next route
+      - receiver: alert-log
+        continue: true
+        group_by: ['...']
+        group_wait: 10s
+        group_interval: 1m
+        repeat_interval: 1h
+      # and to the phone, grouped as set above
+      - receiver: phone
 
-muteTimes:
+# Removes a setting from before the summary existed, which kept warnings off the phone
+deleteMuteTimes:
   - orgId: 1
     name: until-the-8am-summary-exists
-    time_intervals:
-      - times: [{start_time: '00:00', end_time: '24:00'}]
 
 templates:
   - orgId: 1

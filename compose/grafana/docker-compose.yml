@@ -125,6 +125,37 @@ services:
       retries: 5
       start_period: 60s
 
+  # Keeps every alert in a small database, and sends the 8am summary. See services/alert-log.
+  alert-log:
+    image: python:3.14.11-alpine
+    container_name: alert-log
+    restart: unless-stopped
+    command: [python, -B, /app/alert_log.py]
+    user: "65534:65534"
+    env_file: /etc/sre/alert-log.env
+    environment:
+      TZ: America/Boise
+      SUMMARY_AT: "08:00"
+      KEEP_DAYS: "90"
+      NTFY_URL: http://192.168.0.151
+      NTFY_TOPIC: homelab-alerts
+      SUMMARY_LINK: https://grafana.kscheuer.com/alerting/list
+      DB: /data/alerts.db
+    volumes:
+      - ../../services/alert-log:/app:ro
+      # The database. A folder on the LXC owned by user 65534, made by hand once (see docs/notes.md).
+      - /var/lib/alert-log:/data
+    # No published port: only Grafana reaches it, over this stack's own network
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, wget, -qO, /dev/null, http://127.0.0.1:9800/health]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
 volumes:
   prometheus-data:
   grafana-data:
