@@ -92,7 +92,7 @@ def validate(root):
                      "check", "config", "/etc/prometheus/prometheus.yml", options=("--entrypoint", "promtool"))
     for name, service in stack.items():
         for inside, folder in service["mounts"].items():
-            if folder.startswith("exporters/") and list((root / folder).glob("test_*.py")):
+            if folder.startswith(("exporters/", "services/")) and list((root / folder).glob("test_*.py")):
                 in_container(f"The tests for {name} failed", service, "python", "-B", "-m", "unittest",
                              options=("--user", "65534:65534", "--workdir", inside))
     for file in (root / "grafana").rglob("*.json"):
