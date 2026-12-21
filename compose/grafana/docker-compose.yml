@@ -156,6 +156,37 @@ services:
       retries: 5
       start_period: 30s
 
+  # Stores the logs from every LXC and node for 7 days. See logging/loki.
+  loki:
+    image: grafana/loki:3.7.11
+    container_name: loki
+    restart: unless-stopped
+    command: [-config.file=/etc/loki/loki.yml]
+    volumes:
+      - ../../logging/loki:/etc/loki:ro
+      - loki-data:/loki
+    # No published port: Alloy writes to it and Grafana reads from it over this stack's own network.
+    # No health check either, because the image has no tool to run one.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # Reads the logs the other machines send (logging/receiver, installed on the LXC by hand), and passes them to Loki.
+  alloy:
+    image: grafana/alloy:v1.23.0
+    container_name: alloy
+    restart: unless-stopped
+    command: [run, /etc/alloy/config.alloy, --storage.path=/var/lib/alloy/data, --disable-reporting]
+    volumes:
+      - ../../logging/alloy:/etc/alloy:ro
+      - /var/log/journal/remote:/var/log/journal/remote:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      # Remembers how far it has read, so a restart doesn't send lines twice
+      - alloy-data:/var/lib/alloy/data
+    depends_on: [loki]
+    security_opt: ["no-new-privileges:true"]
+
 volumes:
   prometheus-data:
   grafana-data:
+  loki-data:
+  alloy-data:
