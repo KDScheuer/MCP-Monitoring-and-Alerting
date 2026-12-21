@@ -11,7 +11,9 @@ description = "Email address"
 regex = '''(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b'''
 keywords = ["@"]
 [[rules.allowlists]]
-regexes = ['''(?i)@(?:[a-z0-9-]+\.)*example\.(?:com|org)$''', '''(?i)@users\.noreply\.github\.com$''', '''(?i)^git@github\.com$''']
+# systemd units (user@0.service) and a machine's own mail (root@ntfy.localdomain) look like emails but aren't
+regexes = ['''(?i)@(?:[a-z0-9-]+\.)*example\.(?:com|org)$''', '''(?i)@users\.noreply\.github\.com$''', '''(?i)^git@github\.com$''',
+           '''(?i)@[a-z0-9.-]*\.(?:service|scope|slice|socket|target|mount|timer|device|swap|localdomain)$''']
 
 [[rules]]
 id = "healthchecks-ping-url"

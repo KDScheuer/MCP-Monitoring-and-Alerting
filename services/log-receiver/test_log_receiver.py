@@ -1,4 +1,5 @@
 """Run with: python3 -m unittest discover services/log-receiver"""
+import collections
 import http.client
 import ipaddress
 import json
@@ -7,7 +8,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from log_receiver import BadInput, ExportParser, Loki, Stats, handler, to_loki
+from log_receiver import BadInput, ExportParser, Loki, Stats, handler, mask, to_loki
 
 
 def field(name, value):
@@ -76,6 +77,82 @@ class Labels(unittest.TestCase):
 
     def test_long_lines_are_cut(self):
         self.assertEqual(len(self.labels(message="x" * 100_000)[2]), 64 * 1024)
+
+
+class Masking(unittest.TestCase):
+    """The secrets and details here are made up."""
+
+    def check(self, line, want, rules=()):
+        found = collections.Counter()
+        self.assertEqual(mask(line, found), want)
+        self.assertEqual(sorted(found), sorted(rules))
+
+    def test_contact_form_in_a_web_server_line(self):
+        self.check('1.2.3.4 - - [14/Dec/2026:18:52:55 +0000] "GET /contact.html?firstName=Jane&lastName=Doe&email=jane%40example.com'
+                   '&phone=208-555-0100&message=Hi%2C+call+me HTTP/1.1" 200 22116',
+                   '1.2.3.4 - - [14/Dec/2026:18:52:55 +0000] "GET /contact.html?firstName=<hidden>&lastName=<hidden>&email=<hidden>'
+                   '&phone=<hidden>&message=<hidden> HTTP/1.1" 200 22116', ["query"])
+
+    def test_named_fields(self):
+        self.check('login failed password=hunter2 user=bob', "login failed password=<hidden> user=bob", ["named-field"])
+        self.check('  "apiKey": "abc123def",', '  "apiKey": "<hidden>",', ["named-field"])
+        self.check("SMTP_PASSWORD: s3cret!", "SMTP_PASSWORD: <hidden>", ["named-field"])
+        self.check('var="GF_SECURITY_ADMIN_PASSWORD=hunter2"', 'var="GF_SECURITY_ADMIN_PASSWORD=<hidden>"', ["named-field"])
+        self.check("token = 'abc'", "token = '<hidden>'", ["named-field"])
+        self.check('{"client_secret":"a\\"b","x":1}', '{"client_secret":"<hidden>","x":1}', ["named-field"])
+
+    def test_headers_and_bearer(self):
+        self.check("Authorization: Basic dXNlcjpwYXNz", "Authorization: <hidden>", ["header"])
+        self.check("cookie: session=abc; theme=dark", "cookie: <hidden>", ["header"])
+        self.check("calling api with Bearer abcdefghijklmnop.qrs", "calling api with Bearer <hidden>", ["bearer"])
+
+    def test_token_shapes_anywhere(self):
+        # Made-up tokens, put together here so the repo's secret scanner doesn't mistake them for real ones
+        jwt = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"])
+        self.check(f"got {jwt} from login", "got <hidden> from login", ["token"])
+        self.check("tunnel run eyJhIjoiMTIzNDU2Nzg5MCIsInQiOiJhYmMifQ==", "tunnel run <hidden>", ["token"])
+        self.check("ghp_" + "a" * 36 + " and tk_" + "b" * 29 + " and " + "AKIA" + "ABCDEFGHIJKLMNOP",
+                   "<hidden> and <hidden> and <hidden>", ["token"])
+        self.check("key sk-ant-api03-" + "c" * 40, "key <hidden>", ["token"])
+
+    def test_url_password_and_private_key(self):
+        self.check("connecting to postgres://immich:pa55word@db:5432/immich", "connecting to postgres://immich:<hidden>@db:5432/immich",
+                   ["url-password"])
+        self.check("key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n-----END OPENSSH PRIVATE KEY-----\ndone",
+                   "key:\n<hidden>\ndone", ["private-key"])
+
+    def test_emails_keep_their_domain(self):
+        self.check("Username or password is incorrect. Username: jane.doe@example.com",
+                   "Username or password is incorrect. Username: <hidden>@example.com", ["email"])
+
+    def test_real_lines_that_are_not_secrets(self):
+        for line in [
+            "Started user@0.service - User Manager for UID 0.",
+            "Started container-getty@1.service - Container Getty on /dev/tty1.",
+            "root :  PWD=/root ; USER=root ; COMMAND=/usr/bin/apt-get update",
+            "systemd-journal-upload.service: Main process exited, code=exited, status=1/FAILURE",
+            'INF precheck component="Cloudflare API" details="API is reachable" status=pass',
+            "LOG [Microservices:SessionService] Deleted 0 expired session tokens",
+            "[AUTH] INFO: Login by token. IP=192.168.0.120",
+            "Closed systemd-ask-password-wall.path - Forward Password Requests to Wall Directory Watch.",
+            'msg="Migration successfully executed" id="add lease_token column to secret_keeper" duration=594µs',
+            'LOG [Api:RouterExplorer] Mapped {/api/api-keys, DELETE} route',
+            '    "SMTP_PASSWORD": null,',
+            '    "LDAP_QUERY_PASSWORD": "",',
+            '  "seededApiKey": "",',
+            'logger=bleve-backend msg="Storing index in cache" key="{Namespace:default Group:folder.grafana.app}"',
+            'GET /.htpasswd HTTP/1.1" 404 154 "-" "Mozilla/5.0" "1.2.3.4"',
+            "status=sent (delivered to mailbox) relay=local",
+            'var="GF_SECURITY_ADMIN_PASSWORD=*********"',
+            '  "authSecretKey": "*****",',
+            "INF Registered tunnel connection location=sea07 protocol=quic signature_algorithm=ECDSA_WITH_SHA256",
+            '    "PASSWORD_RESET_TOKEN_TIME": 48,',
+            '    "REVERSE_PROXY_AUTH_SECRET_HEADER": "X-Mealie-Reverse-Proxy-Secret",',
+            'id="Add scope to alert.notifications.receivers:read and alert.notifications.receivers.secrets:read"',
+            "9AF3D1E1: to=<root@ntfy.localdomain>, orig_to=<root>, relay=local, status=sent",
+            "systemd-udev-load-credentials.service: Deactivated successfully.",
+        ]:
+            self.check(line, line)
 
 
 class FakeLoki:
@@ -158,6 +235,15 @@ class Receiving(unittest.TestCase):
         self.assertEqual(self.upload(entry())[0], 200)
         self.assertIn("log_receiver_refused_total 1", self.stats.render())
         self.assertNotIn("log_receiver_lines_total{", self.stats.render())
+
+    def test_secrets_are_hidden_before_loki_sees_them(self):
+        code, _ = self.upload(entry("login password=hunter2 for jane@example.com") + entry("GET /?token=abc HTTP/1.1"))
+        self.assertEqual(code, 200)
+        self.assertEqual(self.loki.lines(), [("diun", "login password=<hidden> for <hidden>@example.com"),
+                                             ("diun", "GET /?token=<hidden> HTTP/1.1")])
+        metrics = self.stats.render()
+        for rule, n in (("named-field", 1), ("email", 1), ("query", 1), ("token", 0)):
+            self.assertIn(f'log_receiver_hidden_lines_total{{rule="{rule}"}} {n}', metrics)
 
     def test_not_the_export_format(self):
         self.assertEqual(self.upload(b"MESSAGE\n" + struct.pack("<Q", 3) + b"abcX\n\n")[0], 400)
