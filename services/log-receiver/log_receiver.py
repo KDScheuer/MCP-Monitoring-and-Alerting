@@ -11,7 +11,11 @@ several of those files live skips lines that arrive a few seconds late (todo 6.3
 
 Each line gets these labels: host, service_name, level, container (Docker only) and source="journal".
 GET /metrics shows how many lines came from each host, for Prometheus.
+
+Secrets and personal details are hidden before anything is stored (see MASKS). The logs are read later by
+MCP tools that send them to the Claude API, so what isn't stored can't leak from there.
 """
+import collections
 import ipaddress
 import json
 import os
@@ -29,6 +33,84 @@ SESSION = re.compile(r"session-.+\.scope")  # every SSH login is its own unit; c
 MAX_FIELD = 4 * 2**20  # a single journal field bigger than this is not a log line
 MAX_LINE = 64 * 2**10  # longer lines are cut, so one runaway line can't fill Loki
 BATCH_LINES, BATCH_BYTES = 2000, 2**20
+
+HIDDEN = "<hidden>"
+SECRET_WORDS = r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?|session[_-]?id|signature)"
+NOT_SECRET = {"", "true", "false", "null", "none", "nil", HIDDEN}  # settings printed at startup, not secrets
+# Names like TOKEN_TIME, signature_algorithm or AUTH_SECRET_HEADER are about a secret, but their value isn't one.
+# Nor is what follows a systemd unit's name (systemd-udev-load-credentials.service: Deactivated successfully).
+ABOUT_A_SECRET = re.compile(r"(?i)[_.-]?(?:algorithm|alg|type|time|ttl|length|len|header|file|path|enabled|expiry|expires|lifetime|count)$"
+                            r"|\.(?:service|socket|scope|slice|target|mount|timer|device|swap)$")
+# A name@host that isn't someone's email: systemd units (user@0.service) and the machine's own mail (root@ntfy.localdomain)
+NOT_EMAIL = {"service", "scope", "slice", "socket", "target", "mount", "timer", "path", "device", "swap",
+             "localdomain", "local", "lan", "internal", "arpa"}
+
+
+def hide_value(value):
+    """<hidden> in place of a value, keeping its quotes so JSON still reads as JSON. None if it's no secret."""
+    quote = value[0] if len(value) > 1 and value[0] in "\"'" and value[-1] == value[0] else ""
+    inner = value[1:-1] if quote else value
+    if inner.strip().lower() in NOT_SECRET or set(inner) == {"*"}:  # ***** is already hidden by the program
+        return None
+    return quote + HIDDEN + quote
+
+
+def hide_named(m):
+    return None if ABOUT_A_SECRET.search(m[1]) else (h := hide_value(m[3])) and m[1] + m[2] + h
+
+
+def hide_email(m):
+    return None if m[3].lower() in NOT_EMAIL else f"{HIDDEN}@{m[2]}"
+
+
+# (name, pattern, what to put in place of a match: text, or a function that gives None to leave it alone).
+# In this order: the specific rules first, so a password in a URL is counted as that and not as an email.
+MASKS = [
+    ("private-key", re.compile(r"-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY-----.*?(?:-----END \1PRIVATE KEY-----|\Z)", re.S),
+     HIDDEN),
+    # https://user:password@host
+    ("url-password", re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]+:)([^\s/@]+)@"),
+     lambda m: None if m[2] == HIDDEN else f"{m[1]}{HIDDEN}@"),
+    # Authorization: Basic ..., Cookie: a=1; b=2 (everything after the name, to the end of the line or quote)
+    ("header", re.compile(r"(?i)\b((?:set-)?cookie|(?:proxy-)?authorization|x-api-key)([\"']?[ \t]*[:=][ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\"'\n]+)"),
+     lambda m: (h := hide_value(m[3].rstrip())) and m[1] + m[2] + h),
+    ("bearer", re.compile(r"(?i)\b(bearer[ \t]+)([A-Za-z0-9._~+/-]{8,}=*)"), lambda m: m[1] + HIDDEN),
+    # Shapes that are always a secret, wherever they are: JWTs and base64 JSON (eyJ...), GitHub, Anthropic,
+    # OpenAI, Slack, AWS and ntfy tokens
+    ("token", re.compile(r"\beyJ[A-Za-z0-9_+/=-]{10,}(?:\.[A-Za-z0-9_+/=-]+){0,2}"
+                         r"|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"
+                         r"|\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+                         r"|\bAKIA[0-9A-Z]{16}\b|\btk_[A-Za-z0-9]{24,}"), HIDDEN),
+    # Every value in a query string: ?email=x&phone=y. Web forms that fall back to GET put what people typed
+    # here, and so do links with tokens in them. The names stay, so it's still clear which page was asked for.
+    ("query", re.compile(r"([?&][A-Za-z0-9_.\[\]%-]+=)([^&\s\"'#<>]+)"), lambda m: m[1] + HIDDEN),
+    # password=x, "apiKey": "x", SMTP_PASSWORD: x. A colon needs a space or a quoted name before it, so
+    # permission names like secrets:read are left alone.
+    ("named-field", re.compile(r"(?i)(?<![\w.-])([\w.-]*" + SECRET_WORDS + r"[\w.-]*)"
+                               r"((?:[\"']?[ \t]*=|[\"'][ \t]*:|[ \t]*:(?=[ \t]))[ \t]*)"
+                               r"(\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*'|[^\s,;&\"'}\]<>]+)"), hide_named),
+    # The part before the @, so the domain is still there to see which mail server something was about
+    ("email", re.compile(r"\b([A-Za-z0-9._%+-]+)@((?:[A-Za-z0-9-]+\.)+([A-Za-z]{2,}))\b"), hide_email),
+]
+
+
+def mask(line, found=None):
+    """The line with secrets and personal details hidden. Counts each rule that hid something in found."""
+    for name, pattern, replacement in MASKS:
+        hits = 0
+
+        def swap(m):
+            nonlocal hits
+            new = replacement if isinstance(replacement, str) else replacement(m)
+            if new is None or new == m[0]:
+                return m[0]
+            hits += 1
+            return new
+
+        line = pattern.sub(swap, line)
+        if hits and found is not None:
+            found[name] += 1
+    return line
 
 
 class BadInput(Exception):
@@ -96,8 +178,9 @@ def text(value):
     return value.decode("utf-8", "replace") if value is not None else None
 
 
-def to_loki(entry):
-    """(labels, timestamp in nanoseconds as text, line) for one entry, or None if it has no message."""
+def to_loki(entry, found=None):
+    """(labels, timestamp in nanoseconds as text, line) for one entry, or None if it has no message.
+    Secrets in the line are hidden first; found counts which rules hid something."""
     message = text(entry.get("MESSAGE"))
     if message is None or "__REALTIME_TIMESTAMP" not in entry:
         return None
@@ -118,7 +201,7 @@ def to_loki(entry):
     }
     if container:
         labels["container"] = container
-    line = COLOURS.sub("", message)[:MAX_LINE]
+    line = mask(COLOURS.sub("", message), found)[:MAX_LINE]  # hidden before cutting, so no half secret is left
     return labels, f"{int(entry['__REALTIME_TIMESTAMP'])}000", line
 
 
@@ -158,6 +241,7 @@ class Stats:
     def __init__(self):
         self.lock = threading.Lock()
         self.lines, self.last, self.other = {}, {}, {"refused": 0, "loki_errors": 0, "bad_requests": 0, "turned_away": 0}
+        self.hidden = {name: 0 for name, _, _ in MASKS}
 
     def received(self, lines):
         with self.lock:
@@ -165,6 +249,11 @@ class Stats:
                 host = labels["host"]
                 self.lines[host] = self.lines.get(host, 0) + 1
                 self.last[host] = max(self.last.get(host, 0), int(ts) / 1e9)
+
+    def masked(self, found):
+        with self.lock:
+            for name, n in found.items():
+                self.hidden[name] += n
 
     def add(self, name, n=1):
         with self.lock:
@@ -184,6 +273,9 @@ class Stats:
                      "loki_errors": "Requests answered 503 because Loki couldn't be reached. The sender tries again.",
                      "bad_requests": "Requests that weren't in the journal export format.",
                      "turned_away": "Requests from addresses that aren't allowed."}
+            out += ["# HELP log_receiver_hidden_lines_total Lines with a secret or personal detail hidden, by the rule that found it.",
+                    "# TYPE log_receiver_hidden_lines_total counter"]
+            out += [f'log_receiver_hidden_lines_total{{rule="{name}"}} {n}' for name, n in self.hidden.items()]
             for name, n in self.other.items():
                 out += [f"# HELP log_receiver_{name}_total {helps[name]}", f"# TYPE log_receiver_{name}_total counter",
                         f"log_receiver_{name}_total {n}"]
@@ -247,18 +339,18 @@ def handler(loki, stats, allowed):
             if self.path != "/upload":
                 self.close_connection = True
                 return self.reply(404, "not found\n")
-            parser, batch, size = ExportParser(), [], 0
+            parser, batch, size, found = ExportParser(), [], 0, collections.Counter()
             try:
                 for piece in chunks(self.rfile, self.headers):
                     for entry in parser.feed(piece):
-                        if line := to_loki(entry):
+                        if line := to_loki(entry, found):
                             batch.append(line)
                             size += len(line[2])
                     if len(batch) >= BATCH_LINES or size >= BATCH_BYTES:
                         if loki.push(batch):
                             stats.received(batch)
                         batch, size = [], 0
-                batch += [x for x in map(to_loki, parser.finish()) if x]
+                batch += [x for x in (to_loki(e, found) for e in parser.finish()) if x]
                 if batch:
                     if loki.push(batch):
                         stats.received(batch)
@@ -272,6 +364,7 @@ def handler(loki, stats, allowed):
                 print(f"answered 503 to {self.client_address[0]}: {e}", flush=True)
                 self.close_connection = True
                 return self.reply(503, "Loki is unavailable, try again later\n")
+            stats.masked(found)  # counted only once the lines are stored, so lines sent again aren't counted twice
             self.reply(200, "OK.\n")
 
         def log_message(self, *args):
