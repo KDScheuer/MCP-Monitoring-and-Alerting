@@ -1,0 +1,294 @@
+"""The log receiver: takes the system logs every LXC and node sends, and stores them in Loki.
+
+Each machine runs systemd-journal-upload (logging/sender). It POSTs its new journal entries to /upload in
+the journal export format, a few hundred at a time, and saves how far it got only when the answer is 200.
+So this answers 200 only after Loki has stored the lines. If Loki can't be reached it answers 503: the
+sender stops, systemd starts it again, and it sends the same lines again. Nothing is lost while Loki or
+this receiver is down, as long as the machine still has the lines in its own journal.
+
+Why not systemd-journal-remote and Alloy: they save the lines in one journal file per machine, and reading
+several of those files live skips lines that arrive a few seconds late (todo 6.3).
+
+Each line gets these labels: host, service_name, level, container (Docker only) and source="journal".
+GET /metrics shows how many lines came from each host, for Prometheus.
+"""
+import ipaddress
+import json
+import os
+import re
+import struct
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LEVELS = ["emergency", "alert", "critical", "error", "warning", "notice", "info", "debug"]
+COLOURS = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # terminal colour codes; the same line in two colours is one line
+SESSION = re.compile(r"session-.+\.scope")  # every SSH login is its own unit; count them as one
+MAX_FIELD = 4 * 2**20  # a single journal field bigger than this is not a log line
+MAX_LINE = 64 * 2**10  # longer lines are cut, so one runaway line can't fill Loki
+BATCH_LINES, BATCH_BYTES = 2000, 2**20
+
+
+class BadInput(Exception):
+    """The request isn't in the journal export format. The sender gets a 400."""
+
+
+class LokiDown(Exception):
+    """Loki couldn't be reached or had an error. The sender gets a 503 and sends the lines again later."""
+
+
+class ExportParser:
+    """Turns the journal export format, fed in pieces of any size, into entries ({field: bytes}).
+
+    The format: one field per line as NAME=value, or for values with newlines or binary data, NAME, a
+    newline, the length as 8 bytes little-endian, the value and a newline. An empty line ends an entry.
+    """
+
+    def __init__(self):
+        self.buffer = b""
+        self.entry = {}
+
+    def feed(self, data):
+        self.buffer += data
+        entries, buf, pos = [], self.buffer, 0
+        while True:
+            end = buf.find(b"\n", pos)
+            if end < 0:
+                if len(buf) - pos > MAX_FIELD:
+                    raise BadInput("a field is too long")
+                break
+            line = buf[pos:end]
+            if not line:  # an empty line ends the entry
+                if self.entry:
+                    entries.append(self.entry)
+                    self.entry = {}
+                pos = end + 1
+            elif b"=" in line:
+                name, _, value = line.partition(b"=")
+                self.entry[name.decode("ascii", "replace")] = value
+                pos = end + 1
+            else:  # a binary field: the length, then the value
+                if len(buf) < end + 9:
+                    break
+                (size,) = struct.unpack_from("<Q", buf, end + 1)
+                if size > MAX_FIELD:
+                    raise BadInput("a field is too long")
+                stop = end + 9 + size
+                if len(buf) < stop + 1:
+                    break
+                if buf[stop:stop + 1] != b"\n":
+                    raise BadInput("a binary field doesn't end with a newline")
+                self.entry[line.decode("ascii", "replace")] = buf[end + 9:stop]
+                pos = stop + 1
+        self.buffer = buf[pos:]
+        return entries
+
+    def finish(self):
+        """The request ended. An entry without its closing empty line still counts."""
+        done = [self.entry] if self.entry else []
+        self.entry = {}
+        return done
+
+
+def text(value):
+    return value.decode("utf-8", "replace") if value is not None else None
+
+
+def to_loki(entry):
+    """(labels, timestamp in nanoseconds as text, line) for one entry, or None if it has no message."""
+    message = text(entry.get("MESSAGE"))
+    if message is None or "__REALTIME_TIMESTAMP" not in entry:
+        return None
+    container, unit, program = text(entry.get("CONTAINER_NAME")), text(entry.get("_SYSTEMD_UNIT")), text(entry.get("SYSLOG_IDENTIFIER"))
+    if container:  # immich-server-1 is the service immich-server
+        service = re.sub(r"-[0-9]+$", "", container)
+    elif unit:
+        service = "session" if SESSION.fullmatch(unit) else unit.removesuffix(".service")
+    else:  # the kernel and a few daemons have no unit
+        service = program or "unknown"
+    priority = text(entry.get("PRIORITY")) or ""
+    labels = {
+        "source": "journal",
+        "host": text(entry.get("_HOSTNAME")) or "unknown",
+        "service_name": service,
+        # Docker marks everything a container writes to stderr as an error, so this is a hint, not the truth
+        "level": LEVELS[int(priority)] if priority.isdigit() and int(priority) < 8 else "unknown",
+    }
+    if container:
+        labels["container"] = container
+    line = COLOURS.sub("", message)[:MAX_LINE]
+    return labels, f"{int(entry['__REALTIME_TIMESTAMP'])}000", line
+
+
+class Loki:
+    def __init__(self, url, stats):
+        self.url = url.rstrip("/") + "/loki/api/v1/push"
+        self.stats = stats
+
+    def push(self, lines):
+        """Store [(labels, timestamp, line)], and say whether Loki kept all of them.
+        Raises LokiDown if the sender should try again later."""
+        streams = {}
+        for labels, ts, line in lines:
+            streams.setdefault(tuple(sorted(labels.items())), []).append([ts, line])
+        body = json.dumps({"streams": [{"stream": dict(k), "values": v} for k, v in streams.items()]}).encode()
+        request = urllib.request.Request(self.url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(request, timeout=30).close()
+            return True
+        except urllib.error.HTTPError as e:
+            with e:  # closes Loki's answer
+                reason = e.read(300).decode("utf-8", "replace").strip()
+            if e.code >= 500 or e.code == 429:
+                raise LokiDown(f"Loki answered {e.code}")
+            # Loki keeps the lines it can and refuses the rest, such as lines older than 7 days.
+            # Sending them again won't help, so count them and carry on.
+            self.stats.add("refused", len(lines))
+            print(f"Loki refused some lines ({e.code}): {reason}", flush=True)
+            return False
+        except OSError as e:
+            raise LokiDown(f"Loki couldn't be reached: {e}")
+
+
+class Stats:
+    """Counters for GET /metrics."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.lines, self.last, self.other = {}, {}, {"refused": 0, "loki_errors": 0, "bad_requests": 0, "turned_away": 0}
+
+    def received(self, lines):
+        with self.lock:
+            for labels, ts, _ in lines:
+                host = labels["host"]
+                self.lines[host] = self.lines.get(host, 0) + 1
+                self.last[host] = max(self.last.get(host, 0), int(ts) / 1e9)
+
+    def add(self, name, n=1):
+        with self.lock:
+            self.other[name] += n
+
+    def render(self):
+        def esc(v):
+            return v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        with self.lock:
+            out = ["# HELP log_receiver_lines_total Log lines stored in Loki, by the host that sent them.",
+                   "# TYPE log_receiver_lines_total counter"]
+            out += [f'log_receiver_lines_total{{host="{esc(h)}"}} {n}' for h, n in sorted(self.lines.items())]
+            out += ["# HELP log_receiver_last_line_timestamp_seconds Time of the newest line stored from each host.",
+                    "# TYPE log_receiver_last_line_timestamp_seconds gauge"]
+            out += [f'log_receiver_last_line_timestamp_seconds{{host="{esc(h)}"}} {t:.3f}' for h, t in sorted(self.last.items())]
+            helps = {"refused": "Lines Loki refused for good, such as lines older than 7 days.",
+                     "loki_errors": "Requests answered 503 because Loki couldn't be reached. The sender tries again.",
+                     "bad_requests": "Requests that weren't in the journal export format.",
+                     "turned_away": "Requests from addresses that aren't allowed."}
+            for name, n in self.other.items():
+                out += [f"# HELP log_receiver_{name}_total {helps[name]}", f"# TYPE log_receiver_{name}_total counter",
+                        f"log_receiver_{name}_total {n}"]
+        return "\n".join(out) + "\n"
+
+
+def chunks(rfile, headers):
+    """The request body, piece by piece. The sender uses chunked transfer encoding."""
+    if headers.get("Transfer-Encoding", "").lower() == "chunked":
+        while True:
+            size_line = rfile.readline(100)
+            try:
+                size = int(size_line.split(b";")[0].strip(), 16)
+            except ValueError:
+                raise BadInput("bad chunk size")
+            if size == 0:
+                while rfile.readline(1000).strip():  # optional trailers, then an empty line
+                    pass
+                return
+            data = rfile.read(size)
+            if len(data) < size or rfile.readline(3).strip():
+                raise BadInput("chunk cut short")
+            yield data
+    else:
+        left = int(headers.get("Content-Length") or 0)
+        while left > 0:
+            data = rfile.read(min(left, 2**16))
+            if not data:
+                raise BadInput("body cut short")
+            left -= len(data)
+            yield data
+
+
+def handler(loki, stats, allowed):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # senders keep their connection open between uploads
+        timeout = 120  # seconds of silence before a connection is dropped
+
+        def reply(self, code, text_, content_type="text/plain"):
+            body = text_.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                return self.reply(200, "ok\n")
+            if self.path == "/metrics":
+                return self.reply(200, stats.render(), "text/plain; version=0.0.4")
+            self.reply(404, "not found\n")
+
+        def do_POST(self):
+            if not any(ipaddress.ip_address(self.client_address[0]) in net for net in allowed):
+                stats.add("turned_away")
+                self.close_connection = True
+                return self.reply(403, "not allowed\n")
+            if self.path != "/upload":
+                self.close_connection = True
+                return self.reply(404, "not found\n")
+            parser, batch, size = ExportParser(), [], 0
+            try:
+                for piece in chunks(self.rfile, self.headers):
+                    for entry in parser.feed(piece):
+                        if line := to_loki(entry):
+                            batch.append(line)
+                            size += len(line[2])
+                    if len(batch) >= BATCH_LINES or size >= BATCH_BYTES:
+                        if loki.push(batch):
+                            stats.received(batch)
+                        batch, size = [], 0
+                batch += [x for x in map(to_loki, parser.finish()) if x]
+                if batch:
+                    if loki.push(batch):
+                        stats.received(batch)
+            except BadInput as e:
+                stats.add("bad_requests")
+                print(f"bad upload from {self.client_address[0]}: {e}", flush=True)
+                self.close_connection = True  # the rest of the body is unread
+                return self.reply(400, f"{e}\n")
+            except LokiDown as e:
+                stats.add("loki_errors")
+                print(f"answered 503 to {self.client_address[0]}: {e}", flush=True)
+                self.close_connection = True
+                return self.reply(503, "Loki is unavailable, try again later\n")
+            self.reply(200, "OK.\n")
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+def main():
+    env = os.environ
+    allowed = [ipaddress.ip_network(n.strip()) for n in env.get("ALLOWED_NETWORKS", "192.168.0.0/24").split(",")]
+    stats = Stats()
+    loki = Loki(env.get("LOKI_URL", "http://loki:3100"), stats)
+    port = int(env.get("PORT", "19532"))
+    print(f"listening on {port}, storing in {loki.url}, accepting {', '.join(map(str, allowed))}", flush=True)
+    ThreadingHTTPServer(("", port), handler(loki, stats, allowed)).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

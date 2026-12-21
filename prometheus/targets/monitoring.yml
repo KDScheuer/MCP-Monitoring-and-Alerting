@@ -6,3 +6,8 @@
 - targets: ["grafana:3000"]
   labels:
     service: grafana
+
+# How many log lines each machine sent, and when the last one arrived
+- targets: ["log-receiver:19532"]
+  labels:
+    service: log-receiver
