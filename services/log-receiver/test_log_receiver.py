@@ -8,7 +8,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from log_receiver import BadInput, ExportParser, Loki, Stats, handler, mask, to_loki
+from log_receiver import BadInput, ExportParser, Loki, Stats, handler, mask, problems, to_loki
 
 
 def field(name, value):
@@ -155,6 +155,43 @@ class Masking(unittest.TestCase):
             self.check(line, line)
 
 
+class Problems(unittest.TestCase):
+    """Real lines from the homelab, and the kinds of problem they should count as."""
+
+    def kinds(self, line, level="info", container=None):
+        labels = {"level": level, **({"container": container} if container else {})}
+        return problems(labels, line)
+
+    def test_real_problem_lines(self):
+        for line, want in [
+            ('[error] dnsproxy: exchange failed upstream=tls://dns.adguard-dns.com:853 duration=12.05s err="i/o timeout"',
+             ["error", "timeout"]),
+            ("control: map response long-poll timed out!", ["timeout"]),
+            ("Error: Connection refused, code=ECONNREFUSED, POST http://0.0.0.0:8266/api, timeout=30000", ["error", "refused"]),
+            ("dial tcp: lookup db on 127.0.0.11:53: no such host", ["dns"]),
+            ("Out of memory: Killed process 1234 (immich) total-vm:123kB", ["memory"]),
+            ("write /data/x: no space left on device", ["disk"]),
+            ("Failed password for root from 1.2.3.4 port 22 ssh2", ["error", "permission"]),
+            ('1.2.3.4 - - [21/Dec/2026:09:00:00 +0000] "GET / HTTP/1.1" 502 157 "-" "curl"', ["http_5xx"]),
+            ('INFO:     192.168.0.146:5652 - "POST /submit HTTP/1.1" 500 Internal Server Error', ["error", "http_5xx"]),
+        ]:
+            self.assertEqual(self.kinds(line, container="x"), want, line)
+
+    def test_not_problems(self):
+        for line in [
+            "Started user@0.service - User Manager for UID 0.",
+            "request timeout=30s retries=3",
+            '  "timeout": 30000,',
+            '1.2.3.4 - - [21/Dec/2026:09:00:00 +0000] "GET / HTTP/1.1" 200 5023 "-" "curl"',
+            '1.2.3.4 - - [21/Dec/2026:09:00:00 +0000] "GET /x HTTP/1.1" 404 157 "-" "curl"',
+        ]:
+            self.assertEqual(self.kinds(line), [], line)
+
+    def test_system_log_level_counts_but_docker_stderr_does_not(self):
+        self.assertEqual(self.kinds("kernel: something broke", level="error"), ["error"])
+        self.assertEqual(self.kinds("Listening on port 8080", level="error", container="app-1"), [])
+
+
 class FakeLoki:
     """Stands in for Loki: stores pushes, or answers with an error code."""
 
@@ -244,6 +281,30 @@ class Receiving(unittest.TestCase):
         metrics = self.stats.render()
         for rule, n in (("named-field", 1), ("email", 1), ("query", 1), ("token", 0)):
             self.assertIn(f'log_receiver_hidden_lines_total{{rule="{rule}"}} {n}', metrics)
+
+    def test_counts_by_service_and_problem(self):
+        code, _ = self.upload(entry("upstream i/o timeout", CONTAINER_NAME="adguard-adguard-1") + entry("fine")
+                              + entry("disk: no space left on device", PRIORITY="3"))
+        self.assertEqual(code, 200)
+        metrics = self.stats.render()
+        for want in ['log_receiver_service_lines_total{host="diun",service="adguard-adguard",level="info"} 1',
+                     'log_receiver_service_lines_total{host="diun",service="ssh",level="info"} 1',
+                     'log_receiver_service_lines_total{host="diun",service="ssh",level="error"} 1',
+                     'log_receiver_problem_lines_total{host="diun",service="adguard-adguard",kind="timeout"} 1',
+                     'log_receiver_problem_lines_total{host="diun",service="ssh",kind="error"} 1',
+                     'log_receiver_problem_lines_total{host="diun",service="ssh",kind="disk"} 1']:
+            self.assertIn(want, metrics)
+        self.assertEqual(metrics.count("log_receiver_problem_lines_total{"), 3)
+
+    def test_too_many_services_fold_into_other(self):
+        import log_receiver
+        self.addCleanup(setattr, log_receiver, "MAX_SERIES", log_receiver.MAX_SERIES)
+        log_receiver.MAX_SERIES = 2
+        self.assertEqual(self.upload(b"".join(entry(f"line {i}", SYSLOG_IDENTIFIER=f"p{i}", _SYSTEMD_UNIT=None)
+                                              for i in range(4)))[0], 200)
+        metrics = self.stats.render()
+        self.assertIn('log_receiver_service_lines_total{host="diun",service="other",level="info"} 2', metrics)
+        self.assertEqual(metrics.count("log_receiver_service_lines_total{"), 3)
 
     def test_not_the_export_format(self):
         self.assertEqual(self.upload(b"MESSAGE\n" + struct.pack("<Q", 3) + b"abcX\n\n")[0], 400)
