@@ -1,5 +1,6 @@
 # Loki: stores the logs from every LXC and node. One instance, data on the grafana LXC's own disk.
-# Alloy writes to it and Grafana reads from it, both over the stack's own network. It has no published port.
+# The log receiver (services/log-receiver) writes to it and Grafana reads from it, both over the stack's
+# own network. It has no published port.
 auth_enabled: false
 
 server:

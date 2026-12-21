@@ -165,28 +165,39 @@ services:
     volumes:
       - ../../logging/loki:/etc/loki:ro
       - loki-data:/loki
-    # No published port: Alloy writes to it and Grafana reads from it over this stack's own network.
+    # No published port: the log receiver writes to it and Grafana reads from it over this stack's own network.
     # No health check either, because the image has no tool to run one.
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
-  # Reads the logs the other machines send (logging/receiver, installed on the LXC by hand), and passes them to Loki.
-  alloy:
-    image: grafana/alloy:v1.23.0
-    container_name: alloy
+  # Takes the logs every LXC and node sends (logging/sender) and stores them in Loki. See services/log-receiver.
+  log-receiver:
+    image: python:3.14.11-alpine
+    container_name: log-receiver
     restart: unless-stopped
-    command: [run, /etc/alloy/config.alloy, --storage.path=/var/lib/alloy/data, --disable-reporting]
+    command: [python, -B, /app/log_receiver.py]
+    user: "65534:65534"
+    environment:
+      LOKI_URL: http://loki:3100
+      # Only machines on the LAN may send
+      ALLOWED_NETWORKS: 192.168.0.0/24
     volumes:
-      - ../../logging/alloy:/etc/alloy:ro
-      - /var/log/journal/remote:/var/log/journal/remote:ro
-      - /etc/machine-id:/etc/machine-id:ro
-      # Remembers how far it has read, so a restart doesn't send lines twice
-      - alloy-data:/var/lib/alloy/data
+      - ../../services/log-receiver:/app:ro
+    ports:
+      # The LAN sends logs here. Nothing can be read back from it except line counts on /metrics.
+      - 19532:19532
     depends_on: [loki]
+    read_only: true
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, wget, -qO, /dev/null, http://127.0.0.1:19532/health]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
 volumes:
   prometheus-data:
   grafana-data:
   loki-data:
-  alloy-data:
