@@ -8,6 +8,14 @@ config:
   statsAddr: 0.0.0.0:15020
   readinessAddr: 0.0.0.0:15021
 
+# Every request log line says which client made it, next to the tool and server it called. The session ID
+# is left out: it's long, and only useful to someone trying to take over a session.
+frontendPolicies:
+  accessLog:
+    add:
+      client: apiKey.client
+    remove: [mcp.session.id]
+
 gateways:
   default:
     port: 3000
@@ -16,6 +24,42 @@ gateways:
 # Each server has its own token that only the gateway has, so nothing else on the network can call them.
 mcp:
   prefixMode: always
+  policies:
+    # One key per client, sent as "Authorization: Bearer <key>". Only each key's SHA-256 hash is here, which
+    # can't be turned back into the key; the keys are in /etc/sre/gateway-clients.env on sre-bot. A request
+    # without a known key is refused. To cut one client off, remove its entry.
+    apiKey:
+      mode: strict
+      keys:
+        # You, in Claude Code on the workstation (7.8)
+        - keyHash: sha256:2e9cb58fd9950c995bcb65e9f1ad4142a39fd48eca4b3b2ff3938f7171df7938
+          metadata: {client: claude-code}
+        # The nightly run on this LXC, with nobody watching (Phase 8)
+        - keyHash: sha256:2d32571d1d0a8919dfa995cf4d22704e5a257962cbaab0fb56a38f1ecebd6dbf
+          metadata: {client: sre-bot}
+
+    # Which client may call which tools. Anything no rule allows is refused, so a server added later
+    # gets no client until a rule here names it. Tool names are without their server's prefix.
+    mcpAuthorization:
+      rules:
+        # claude-code: everything, since you're there to see each call
+        - allow: apiKey.client == "claude-code" && mcp.tool.target in ["grafana", "alerts", "proxmox"]
+        # sre-bot: read everything and save findings, but not clear alerts: marking one handled hides it
+        # from your summary, and that should be a person's call
+        - allow: apiKey.client == "sre-bot" && mcp.tool.target in ["grafana", "proxmox"]
+        - allow: apiKey.client == "sre-bot" && mcp.tool.target == "alerts" && mcp.tool.name in ["list_alerts", "save_finding"]
+
+    # Tool calls per client: 30 a minute, in bursts of up to 30. Listing tools isn't counted, so a client
+    # that hits the limit can still connect. A runaway loop is stopped here, before it floods a server.
+    localRateLimit:
+      conditional:
+        - condition: mcp.methodName == "tools/call"
+          type: requests
+          maxTokens: 30
+          tokensPerFill: 30
+          fillInterval: 60s
+          key: apiKey.client
+
   targets:
     # Read-only Grafana: Prometheus, Loki, dashboards, alerts (compose/sre-bot, mcp-grafana)
     - name: grafana
