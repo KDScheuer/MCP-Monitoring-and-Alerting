@@ -58,11 +58,12 @@ services:
     # No healthcheck, for the same reason as the gateway: no shell or wget in the image
 
   # The alerts MCP server (mcp/alerts): reads the alert log on the grafana LXC, marks alerts handled and
-  # attaches findings. Its image (mcp/image, Python and the MCP SDK) is built here and shared with
-  # mcp-proxmox. The code is mounted, so a code change is a restart, not a rebuild. No published port.
+  # attaches findings. Its image (mcp/image: Python and the MCP SDK) is built here from the same files as
+  # mcp-proxmox's. Each has its own name, since compose can't build one image name for two services. The
+  # code is mounted, so a code change is a restart, not a rebuild. No published port.
   mcp-alerts:
     build: ../../mcp/image
-    image: sre-bot/mcp-python
+    image: sre-bot/mcp-alerts
     container_name: mcp-alerts
     restart: unless-stopped
     command: [python, -B, /app/mcp_alerts.py]
@@ -86,10 +87,10 @@ services:
       start_interval: 2s
 
   # The proxmox MCP server (mcp/proxmox): the cluster's guests and nodes, and the jobs Proxmox ran, read-only.
-  # Same image as mcp-alerts. No published port.
+  # Built from the same files as mcp-alerts' image. No published port.
   mcp-proxmox:
     build: ../../mcp/image
-    image: sre-bot/mcp-python
+    image: sre-bot/mcp-proxmox
     container_name: mcp-proxmox
     restart: unless-stopped
     command: [python, -B, /app/mcp_proxmox.py]
