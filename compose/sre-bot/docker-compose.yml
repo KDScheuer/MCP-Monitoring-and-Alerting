@@ -122,3 +122,29 @@ services:
       retries: 3
       start_period: 30s
       start_interval: 2s
+
+  # The nightly run (services/nightly): triage, then Claude Haiku 5.5 looks into each case through the gateway,
+  # with the sre-bot key like any other client. scale: 0 means `up` never starts it, but sre-deploy still builds
+  # its image and runs its tests. A systemd timer (deploy/sre-bot-nightly.timer) starts it at 4am with
+  # `docker compose run`, while holding sre-deploy's lock, so a deploy never sees it mid-run and two runs
+  # can't overlap.
+  nightly:
+    build: ../../mcp/image
+    image: sre-bot/nightly
+    scale: 0
+    command: [python, -B, /app/investigate.py]
+    # GATEWAY_KEY: the gateway's sre-bot key, alone here, so this job never sees the claude-code key.
+    # ANTHROPIC_API_KEY: the sre-bot workspace's key, with $5 of credit and auto-reload off.
+    env_file: [/etc/sre/nightly.env, /etc/sre/anthropic.env]
+    environment:
+      GATEWAY_URL: http://gateway:3000/mcp
+      # Today's spend, so the daily cap holds across runs, and one report a night for the 8am summary
+      SPEND_LOG: /data/spend.jsonl
+      REPORT_DIR: /data/reports
+    volumes:
+      - ../../services/nightly:/app:ro
+      # Owned by 65534, the user the image runs as. Only token counts, costs and findings: no secrets.
+      - /var/lib/sre-nightly:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

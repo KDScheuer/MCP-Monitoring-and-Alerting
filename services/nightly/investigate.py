@@ -14,8 +14,10 @@ Limits, so a bad night can't run up the bill:
   - the API key's own Console limit is the last line: $5 of credit, with auto-reload off
 Every request prints its tokens and cost.
 
-Run it by hand:  python investigate.py   (needs GATEWAY_KEY and ANTHROPIC_API_KEY; GATEWAY_URL and SPEND_LOG
-are optional). It prints the night's report as JSON.
+Run it by hand:  python investigate.py   (needs GATEWAY_KEY and ANTHROPIC_API_KEY; GATEWAY_URL, SPEND_LOG and
+REPORT_DIR are optional). It prints the night's report as JSON, and with REPORT_DIR also saves it there as
+YYYY-MM-DD.json (UTC), one a night, for the 8am summary. The sre-bot LXC runs it at 4am (compose/sre-bot,
+deploy/sre-bot-nightly.timer).
 """
 import asyncio
 import collections
@@ -339,6 +341,16 @@ async def from_gateway(url, key, spend):
         return await night(Paced(client), lambda: anthropic.AsyncAnthropic(timeout=300, max_retries=3), spend)
 
 
+def write_report(report, folder):
+    """Save the report as <date>.json, all at once, so the summary never reads half a file."""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, report["date"][:10] + ".json")
+    with open(path + ".new", "w") as f:
+        json.dump(report, f, indent=1)
+    os.replace(path + ".new", path)
+    return path
+
+
 def main():
     for name in ("GATEWAY_KEY", "ANTHROPIC_API_KEY"):
         if not os.environ.get(name):
@@ -347,6 +359,8 @@ def main():
     report = asyncio.run(from_gateway(os.environ.get("GATEWAY_URL", "http://gateway:3000/mcp"),
                                       os.environ["GATEWAY_KEY"], spend))
     print(json.dumps(report, indent=1))
+    if folder := os.environ.get("REPORT_DIR"):
+        print(f"saved {write_report(report, folder)}", file=sys.stderr)
 
 
 if __name__ == "__main__":
