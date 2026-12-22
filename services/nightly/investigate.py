@@ -138,15 +138,24 @@ class Spend:
         self.path, self.cap, self.now = path, cap, now
         self.day = self.date()
         self.today = self.night = 0.0
-        if path and os.path.exists(path):
-            with open(path) as f:
-                for line in f:
-                    try:
-                        entry = json.loads(line)
-                    except ValueError:
-                        continue
-                    if entry.get("time", "").startswith(self.day):
-                        self.today += entry.get("cost", 0)
+        for line in self.read():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get("time", "").startswith(self.day):
+                self.today += entry.get("cost", 0)
+
+    def read(self):
+        if not self.path or not os.path.exists(self.path):
+            return []
+        with open(self.path) as f:
+            return f.readlines()
+
+    def write(self, line):
+        if self.path:
+            with open(self.path, "a") as f:
+                f.write(line)
 
     def date(self):
         return datetime.datetime.fromtimestamp(self.now(), datetime.UTC).strftime("%Y-%m-%d")
@@ -166,9 +175,7 @@ class Spend:
         print(f"{case_id} turn {turn}: {entry['input']} in, {entry['cache_read']} cached, {entry['cache_write']} "
               f"written, {entry['output']} out: ${dollars:.4f} (tonight ${self.night:.4f}, today ${self.today:.4f})",
               file=sys.stderr, flush=True)
-        if self.path:
-            with open(self.path, "a") as f:
-                f.write(json.dumps(entry) + "\n")
+        self.write(json.dumps(entry) + "\n")
         return dollars
 
 

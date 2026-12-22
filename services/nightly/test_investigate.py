@@ -7,8 +7,6 @@ import contextlib
 import datetime
 import io
 import json
-import os
-import tempfile
 import unittest
 from types import SimpleNamespace as NS
 
@@ -237,27 +235,37 @@ class Money(unittest.TestCase):
         self.assertAlmostEqual(investigate.cost(usage(10**6, 10**6, 10**6, 10**6)), 0.735)
 
     def test_the_spend_log_carries_over_and_stops_the_night_at_the_cap(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "spend.jsonl")
-            day = datetime.datetime.fromtimestamp(NOW, datetime.UTC).strftime("%Y-%m-%d")
-            yesterday = datetime.datetime.fromtimestamp(NOW - 86400, datetime.UTC).isoformat()
-            with open(path, "w") as f:
-                f.write(json.dumps({"time": yesterday, "cost": 5}) + "\n")  # ignored
-                f.write(json.dumps({"time": f"{day}T01:00:00+00:00", "cost": 0.09}) + "\nnot json\n")
-            spend = investigate.Spend(path, now=lambda: NOW)
-            self.assertEqual(spend.day, day)
-            self.assertAlmostEqual(spend.left, 0.01)
-            # One case's first request costs $0.02: it's sent, then the cap stops the case and the night
-            today = [("a", "x", "error", 300), ("b", "y", "error", 200)]
-            claude = Claude(reply(tool_use(), use=usage(inp=200_000, out=0)))
-            report, _ = night(claude, Gateway(today=today, earlier=[(h, s, k, 1) for h, s, k, _ in today],
-                                              results={"grafana_query_loki_logs": "x"}), spend)
-            self.assertEqual([c["status"] for c in report["cases"]], ["skipped", "skipped"])
-            self.assertEqual(len(claude.requests), 1)
-            self.assertEqual((report["cost"], report["spent_today"]), (0.02, 0.11))
-            with open(path) as f:
-                last = json.loads(f.readlines()[-1])
-            self.assertEqual((last["case"], last["turn"], last["input"], last["cost"]), ("log:a/x/error", 1, 200000, 0.02))
+        day = datetime.datetime.fromtimestamp(NOW, datetime.UTC).strftime("%Y-%m-%d")
+        yesterday = datetime.datetime.fromtimestamp(NOW - 86400, datetime.UTC).isoformat()
+        log = [json.dumps({"time": yesterday, "cost": 5}) + "\n",  # ignored
+               json.dumps({"time": f"{day}T01:00:00+00:00", "cost": 0.09}) + "\n", "not json\n"]
+        spend = MemorySpend(log, now=lambda: NOW)
+        self.assertEqual(spend.day, day)
+        self.assertAlmostEqual(spend.left, 0.01)
+        # One case's first request costs $0.02: it's sent, then the cap stops the case and the night
+        today = [("a", "x", "error", 300), ("b", "y", "error", 200)]
+        claude = Claude(reply(tool_use(), use=usage(inp=200_000, out=0)))
+        report, _ = night(claude, Gateway(today=today, earlier=[(h, s, k, 1) for h, s, k, _ in today],
+                                          results={"grafana_query_loki_logs": "x"}), spend)
+        self.assertEqual([c["status"] for c in report["cases"]], ["skipped", "skipped"])
+        self.assertEqual(len(claude.requests), 1)
+        self.assertEqual((report["cost"], report["spent_today"]), (0.02, 0.11))
+        last = json.loads(log[-1])
+        self.assertEqual((last["case"], last["turn"], last["input"], last["cost"]), ("log:a/x/error", 1, 200000, 0.02))
+
+
+class MemorySpend(investigate.Spend):
+    """The spend log as a list of lines, since the tests run in a read-only container."""
+
+    def __init__(self, lines, **kw):
+        self.lines = lines
+        super().__init__("memory", **kw)
+
+    def read(self):
+        return self.lines
+
+    def write(self, line):
+        self.lines.append(line)
 
 
 class Pacing(unittest.TestCase):
