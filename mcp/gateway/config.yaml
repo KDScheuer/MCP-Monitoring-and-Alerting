@@ -7,11 +7,14 @@ config:
   adminAddr: "off"
   statsAddr: 0.0.0.0:15020
   readinessAddr: 0.0.0.0:15021
-  # Every request log line says which client made it, next to the tool and server it called
-  logging:
-    fields:
-      add:
-        client: apiKey.client
+
+# Every request log line says which client made it, next to the tool and server it called. The session ID
+# is left out: it's long, and only useful to someone trying to take over a session.
+frontendPolicies:
+  accessLog:
+    add:
+      client: apiKey.client
+    remove: [mcp.session.id]
 
 gateways:
   default:
