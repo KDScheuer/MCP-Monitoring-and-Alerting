@@ -13,7 +13,7 @@ gateways:
     port: 3000
 
 # Every MCP server below is served as one at /mcp, each tool named after its server (grafana_...).
-# Still to come: 7.5 proxmox.
+# Each server has its own token that only the gateway has, so nothing else on the network can call them.
 mcp:
   prefixMode: always
   targets:
@@ -35,3 +35,12 @@ mcp:
         backendAuth:
           key:
             file: /etc/agentgateway-secrets/mcp-alerts.token
+    # The Proxmox cluster, read-only: guests, nodes and recent tasks (compose/sre-bot, mcp-proxmox)
+    - name: proxmox
+      mcp:
+        host: http://mcp-proxmox:8000/mcp
+      policies:
+        # mcp-proxmox refuses calls without this token, which only the gateway has
+        backendAuth:
+          key:
+            file: /etc/agentgateway-secrets/mcp-proxmox.token
