@@ -79,7 +79,8 @@ def parse_time(text):
 
 class Log:
     def __init__(self, path):
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        # A file: URI is allowed too, which lets the tests share an in-memory database between connections
+        self.db = sqlite3.connect(path, check_same_thread=False, uri=path.startswith("file:"))
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()  # the web server answers on several threads
         with self.lock, self.db:

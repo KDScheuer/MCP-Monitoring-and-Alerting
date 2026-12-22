@@ -3,9 +3,7 @@ import datetime
 import http.client
 import ipaddress
 import json
-import os
 import sqlite3
-import tempfile
 import threading
 import unittest
 import urllib.error
@@ -77,15 +75,16 @@ class Saving(unittest.TestCase):
         self.assertEqual([r["key"] for r in self.rows()], ["new"])
 
     def test_an_older_database_gets_the_new_columns(self):
-        path = os.path.join(tempfile.mkdtemp(), "old.db")
-        old = sqlite3.connect(path)
+        # In memory and shared, since sre-deploy runs the tests with no writable folder at all
+        path = "file:old-alerts?mode=memory&cache=shared"
+        old = sqlite3.connect(path, uri=True)
+        self.addCleanup(old.close)  # the database lasts while one connection to it is open
         old.executescript("""CREATE TABLE alerts (id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL,
             started REAL NOT NULL, cleared REAL, last_seen REAL NOT NULL, severity TEXT NOT NULL, name TEXT NOT NULL,
             area TEXT NOT NULL, summary TEXT NOT NULL, description TEXT NOT NULL, labels TEXT NOT NULL,
             UNIQUE (source, key, started));
             INSERT INTO alerts VALUES (1, 'grafana', 'k', 1, NULL, 1, 'warning', 'n', 'a', 's', 'd', '{}');""")
         old.commit()
-        old.close()
         log = Log(path)
         self.assertTrue(log.mark_handled(1, "known", NOW))
         [r] = log.recent(0, NOW)
