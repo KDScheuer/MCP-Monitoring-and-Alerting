@@ -142,7 +142,7 @@ groups:
 
       # A machine that stopped sending logs. Even quiet machines log something every few hours (timers,
       # cron), so 6 hours of nothing means its sender or the network is broken. max_over_time keeps the
-      # last known time across a restart of the log receiver, which forgets it.
+      # last known time across a restart of the log receiver, which forgets it. The NAS has its own rule.
       - uid: logs-stopped
         title: Machine stopped sending logs
         condition: B
@@ -160,7 +160,7 @@ groups:
             model:
               refId: A
               instant: true
-              expr: (time() - max by (host) (max_over_time(log_receiver_last_line_timestamp_seconds[3d]))) / 3600
+              expr: (time() - max by (host) (max_over_time(log_receiver_last_line_timestamp_seconds{host!="nas"}[3d]))) / 3600
           - refId: B
             datasourceUid: __expr__
             model:
@@ -168,3 +168,32 @@ groups:
               type: threshold
               expression: A
               conditions: [{evaluator: {type: gt, params: [6]}}]
+
+      # The NAS only sends syslog when DSM logs an event (a sign-in, an update, a backup), which can be
+      # many hours apart: it sent one line in its first 15 hours. 48 hours of nothing means the sending
+      # is broken. Keep the limit under the 3d window, or a restart of the log receiver hides it.
+      - uid: nas-logs-stopped
+        title: NAS stopped sending logs
+        condition: B
+        for: 0s
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: Monitoring}
+        annotations:
+          summary: '{{ $labels.host }} has sent no logs for {{ printf "%.0f" $values.A.Value }} hours'
+          description: 'Its problems won''t show in the logs. In DSM, check Log Center > Log Sending: it sends to 192.168.0.158 port 1514 over TCP.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: (time() - max by (host) (max_over_time(log_receiver_last_line_timestamp_seconds{host="nas"}[3d]))) / 3600
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [48]}}]
