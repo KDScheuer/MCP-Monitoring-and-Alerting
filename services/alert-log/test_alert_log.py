@@ -1,6 +1,11 @@
 """Run with: python3 -m unittest discover services/alert-log"""
 import datetime
+import http.client
+import ipaddress
 import json
+import os
+import sqlite3
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -71,6 +76,29 @@ class Saving(unittest.TestCase):
         self.assertEqual(self.log.prune(NOW, 90), 1)
         self.assertEqual([r["key"] for r in self.rows()], ["new"])
 
+    def test_an_older_database_gets_the_new_columns(self):
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        old = sqlite3.connect(path)
+        old.executescript("""CREATE TABLE alerts (id INTEGER PRIMARY KEY, source TEXT NOT NULL, key TEXT NOT NULL,
+            started REAL NOT NULL, cleared REAL, last_seen REAL NOT NULL, severity TEXT NOT NULL, name TEXT NOT NULL,
+            area TEXT NOT NULL, summary TEXT NOT NULL, description TEXT NOT NULL, labels TEXT NOT NULL,
+            UNIQUE (source, key, started));
+            INSERT INTO alerts VALUES (1, 'grafana', 'k', 1, NULL, 1, 'warning', 'n', 'a', 's', 'd', '{}');""")
+        old.commit()
+        old.close()
+        log = Log(path)
+        self.assertTrue(log.mark_handled(1, "known", NOW))
+        [r] = log.recent(0, NOW)
+        self.assertEqual((r["summary"], r["handled"], r["handled_note"], r["finding"]), ("s", NOW, "known", None))
+        Log(path)  # opening it again changes nothing
+
+    def test_handled_and_findings_need_a_real_alert(self):
+        self.log.add_grafana(message(alert()), NOW)
+        [r] = self.rows()
+        self.assertTrue(self.log.save_finding(r["id"], {"cause": "c"}, NOW))
+        self.assertFalse(self.log.mark_handled(r["id"] + 1, "x", NOW))
+        self.assertFalse(self.log.save_finding(r["id"] + 1, {"cause": "c"}, NOW))
+
     def test_no_news_for_hours_is_not_active(self):
         self.log.add_grafana(message(alert(start=NOW - 10 * HOUR)), NOW - 10 * HOUR)
         [r] = self.rows()
@@ -125,6 +153,21 @@ class Summary(unittest.TestCase):
         self.assertIn("Still going (still active since Dec 18 08:00)", text)
         self.assertNotIn("Disk 3", text)
 
+    def test_handled_alerts_are_left_out_until_they_fire_again(self):
+        log = Log(":memory:")
+        log.add_grafana(message(alert(fp="known", severity="warning", text="blog has no good backup", start=NOW - 5 * HOUR)), NOW - 5 * HOUR)
+        log.add_grafana(message(alert(fp="flap", text="node2 is down", start=NOW - 4 * HOUR)), NOW - 4 * HOUR)
+        log.add_grafana(message(alert("resolved", fp="flap", start=NOW - 4 * HOUR, end=NOW - 3 * HOUR)), NOW - 3 * HOUR)
+        for r in log.recent(0, NOW):
+            log.mark_handled(r["id"], "I know", NOW - 2 * HOUR)
+        self.assertEqual(summary(log.recent(NOW - DAY, NOW), NOW, TZ),
+                         ("Last 24 hours: all quiet", "No alerts in the last 24 hours.\n2 marked handled, left out.", 2))
+        # node2 goes down again: a new entry, so it's back, and only the backup warning is still left out
+        log.add_grafana(message(alert(fp="flap", text="node2 is down", start=NOW - HOUR)), NOW - HOUR)
+        title, text, _ = summary(log.recent(NOW - DAY, NOW), NOW, TZ)
+        self.assertEqual(title, "Last 24 hours: 1 urgent (1 still active)")
+        self.assertEqual(text, "Urgent:\n- node2 is down (still active since 07:00)\n\n1 marked handled, left out.")
+
     def test_long_lists_are_cut(self):
         title, text, _ = self.make(*[(NOW - HOUR, alert(fp=str(i), text="x" * 100, severity="warning")) for i in range(60)])
         self.assertLessEqual(len(text), 3500)
@@ -156,9 +199,12 @@ class Timing(unittest.TestCase):
 
 
 class Api(unittest.TestCase):
+    allowed = [ipaddress.ip_network("127.0.0.0/8")]
+
     def setUp(self):
         self.log = Log(":memory:")
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.log, "w-token", "r-token", 90, clock=lambda: NOW))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.log, "w-token", "r-token", 90, clock=lambda: NOW,
+                                                                    update_token="u-token", allowed=self.allowed))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_port}"
 
@@ -185,11 +231,60 @@ class Api(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual([(a["summary"], a["active"], a["labels"]["area"]) for a in data["alerts"]], [("Disk 3 is too hot", True, "NAS")])
 
+    def test_update_token_only_updates(self):
+        self.call("/grafana", "w-token", message(alert()))
+        [a] = self.call("/alerts", "r-token")[1]["alerts"]
+        handled = f"/alerts/{a['id']}/handled"
+        self.assertEqual(self.call("/alerts", "u-token")[0], 401)
+        self.assertEqual(self.call("/grafana", "u-token", message(alert(fp="new")))[0], 401)
+        for token in (None, "w-token", "r-token"):
+            self.assertEqual(self.call(handled, token, {"note": "x"})[0], 401)
+        self.assertEqual(self.call(handled, "u-token", {"note": "  Known: the backup runs at 2am  "}), (200, {"id": a["id"], "handled": True}))
+        finding = {"cause": "Disk 3's fan\u0007 stopped", "evidence": "56 °C since 02:10", "fix": "Replace the fan", "confidence": "medium"}
+        self.assertEqual(self.call(f"/alerts/{a['id']}/finding", "u-token", finding), (200, {"id": a["id"], "finding": True}))
+        [a] = self.call("/alerts", "r-token")[1]["alerts"]
+        self.assertEqual((a["handled"], a["handled_note"]), (NOW, "Known: the backup runs at 2am"))
+        self.assertEqual(a["finding"], {**finding, "cause": "Disk 3's fan stopped"})  # the control character is gone
+
+    def test_bad_updates(self):
+        self.call("/grafana", "w-token", message(alert()))
+        [a] = self.call("/alerts", "r-token")[1]["alerts"]
+        good = {"cause": "c", "evidence": "e", "fix": "f", "confidence": "high"}
+        bad = {
+            "handled": [{}, {"note": ""}, {"note": "   "}, {"note": 5}, {"note": "x" * 501}, ["note"]],
+            "finding": [{}, {**good, "confidence": "sure"}, {**good, "fix": ""}, {**good, "cause": "x" * 2001}, [good]],
+        }
+        for action, bodies in bad.items():
+            for body in bodies:
+                with self.subTest(action=action, body=str(body)[:40]):
+                    self.assertEqual(self.call(f"/alerts/{a['id']}/{action}", "u-token", body)[0], 400)
+        self.assertEqual(self.call(f"/alerts/{a['id'] + 1}/finding", "u-token", good)[0], 404)
+        self.assertEqual(self.call(f"/alerts/{a['id']}/other", "u-token", good)[0], 404)
+        self.assertEqual(self.call("/alerts/x/handled", "u-token", {"note": "n"})[0], 404)
+        [a] = self.call("/alerts", "r-token")[1]["alerts"]
+        self.assertEqual((a["handled"], a["finding"]), (None, None))
+
     def test_health_and_bad_input(self):
         self.assertEqual(self.call("/health"), (200, {"ok": True}))
         self.assertEqual(self.call("/grafana", "w-token", {"nope": 1})[0], 400)
         self.assertEqual(self.call("/alerts?hours=x", "r-token")[0], 400)
         self.assertEqual(self.call("/other", "r-token")[0], 404)
+
+
+
+class TurnedAway(Api):
+    allowed = [ipaddress.ip_network("10.0.0.0/8")]
+
+    def test_other_addresses_get_no_answer(self):
+        for path in ("/health", "/alerts"):
+            c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+            with self.subTest(path), self.assertRaises((http.client.RemoteDisconnected, ConnectionError)):
+                c.request("GET", path, headers={"Authorization": "Bearer r-token"})
+                c.getresponse()
+            c.close()
+
+    # The checks inherited from Api would all be turned away too
+    test_tokens = test_update_token_only_updates = test_bad_updates = test_health_and_bad_input = None
 
 
 if __name__ == "__main__":

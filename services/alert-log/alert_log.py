@@ -5,9 +5,13 @@ saved with when it started, its severity, where it came from, its message and wh
 SUMMARY_AT local time this sends one ntfy message about the last 24 hours: most serious first, repeats
 merged into a count, and what's still active marked. Entries older than KEEP_DAYS are deleted.
 
-There are two tokens, so a sender can't read the log and a reader can't add to it:
-  WRITE_TOKEN  for the senders: Grafana now, Uptime Kuma later
-  READ_TOKEN   for GET /alerts, which the alerts MCP server will use in Phase 7
+There are three tokens, so each caller can do only its own part:
+  WRITE_TOKEN   for the senders: Grafana now, Uptime Kuma later
+  READ_TOKEN    for GET /alerts, used by the alerts MCP server
+  UPDATE_TOKEN  for the alerts MCP server to mark an alert handled (POST /alerts/<id>/handled) or attach
+                a likely cause and fix (POST /alerts/<id>/finding). It can't add alerts or read them.
+A handled alert is left out of the summary. If it fires again it's a new entry, so it shows up again.
+Only ALLOWED_NETWORKS may connect at all.
 
 With no arguments it runs the server. To send the summary now:  python alert_log.py summary
 To only print it:  python alert_log.py summary --print
@@ -15,7 +19,9 @@ To only print it:  python alert_log.py summary --print
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
+import re
 import os
 import sqlite3
 import sys
@@ -32,6 +38,9 @@ STALE = 3 * HOUR
 # The order in the summary. A missing or unknown severity goes to the phone like a critical, so it ranks next to it.
 RANK = {"critical": 0, "warning": 2}
 LIMIT = 3500  # characters; ntfy turns longer messages into a file attachment
+CONFIDENCE = ("low", "medium", "high")
+NOTE_LIMIT, FINDING_LIMIT = 500, 2000  # characters per field, so a runaway model can't fill the summary
+ACTION = re.compile(r"/alerts/(\d{1,18})/(handled|finding)")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS alerts (
@@ -52,6 +61,13 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE INDEX IF NOT EXISTS alerts_started ON alerts (started);
 CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+# Added after the first version. Log() adds any that an existing database doesn't have yet.
+COLUMNS = {
+    "handled": "REAL",       # when it was marked handled, empty if not
+    "handled_note": "TEXT",  # why, in a few words
+    "finding": "TEXT",       # JSON: cause, evidence, fix, confidence
+    "finding_at": "REAL",
+}
 
 
 def parse_time(text):
@@ -68,6 +84,10 @@ class Log:
         self.lock = threading.Lock()  # the web server answers on several threads
         with self.lock, self.db:
             self.db.executescript(SCHEMA)
+            have = {r["name"] for r in self.db.execute("PRAGMA table_info(alerts)")}
+            for name, kind in COLUMNS.items():
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE alerts ADD COLUMN {name} {kind}")
 
     def add_grafana(self, payload, now):
         """Save the alerts in one Grafana webhook message, and return how many there were."""
@@ -113,6 +133,18 @@ class Log:
                 " ORDER BY started, id", {"fresh": now - STALE, "now": now, "since": since}).fetchall()
         return [dict(r) for r in rows]
 
+    def mark_handled(self, alert_id, note, now):
+        """Leave this alert out of the summary. False if there's no such alert."""
+        with self.lock, self.db:
+            return self.db.execute("UPDATE alerts SET handled = ?, handled_note = ? WHERE id = ?",
+                                   (now, note, alert_id)).rowcount == 1
+
+    def save_finding(self, alert_id, finding, now):
+        """Attach a likely cause and fix, replacing an earlier one. False if there's no such alert."""
+        with self.lock, self.db:
+            return self.db.execute("UPDATE alerts SET finding = ?, finding_at = ? WHERE id = ?",
+                                   (json.dumps(finding), now, alert_id)).rowcount == 1
+
     def prune(self, now, keep_days):
         with self.lock, self.db:
             return self.db.execute("DELETE FROM alerts WHERE COALESCE(cleared, last_seen) < ?", (now - keep_days * DAY,)).rowcount
@@ -139,8 +171,12 @@ def when(t, now, tz):
 
 def summary(rows, now, tz):
     """The morning message, as (title, text, priority), for the rows from Log.recent."""
+    handled = {(r["source"], r["key"]) for r in rows if r.get("handled")}
+    rows = [r for r in rows if not r.get("handled")]
+    handled -= {(r["source"], r["key"]) for r in rows}  # counted with the others if they fired again
+    left_out = f"{len(handled)} marked handled, left out." if handled else ""
     if not rows:
-        return "Last 24 hours: all quiet", "No alerts in the last 24 hours.", 2
+        return "Last 24 hours: all quiet", "\n".join(filter(None, ["No alerts in the last 24 hours.", left_out])), 2
     groups = {}
     for r in rows:  # oldest first, so the last one in each group is the newest
         groups.setdefault((r["source"], r["key"]), []).append(r)
@@ -173,13 +209,15 @@ def summary(rows, now, tz):
     for n, (rank, *_, line, _active) in enumerate(items):
         name = "Urgent" if rank < 2 else "Warnings" if rank == 2 else "Other"
         more = f"...and {len(items) - n} more."
-        if sum(len(x) + 1 for x in lines) + len(line) + len(name) + len(more) + 4 > LIMIT:
+        if sum(len(x) + 1 for x in lines) + len(line) + len(name) + len(more) + len(left_out) + 6 > LIMIT:
             lines.append(more)
             break
         if name != heading:
             lines += ([""] if lines else []) + [f"{name}:"]
             heading = name
         lines.append(line)
+    if left_out:
+        lines += ["", left_out]
     return title, "\n".join(lines), 3 if urgent or active else 2
 
 
@@ -227,7 +265,26 @@ def scheduler(log, config, tz, clock=time.time, sleep=time.sleep):
         sleep(30)
 
 
-def handler(log, write_token, read_token, keep_days, clock=time.time):
+def clean(value, limit, name):
+    """A non-empty string of at most `limit` characters, with no control characters but newlines."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} has to be some text")
+    value = "".join(c for c in value.strip() if c == "\n" or c.isprintable())
+    if len(value) > limit:
+        raise ValueError(f"{name} is longer than {limit} characters")
+    return value
+
+
+def read_finding(body):
+    if not isinstance(body, dict):
+        raise ValueError("send a JSON object")
+    finding = {k: clean(body.get(k), FINDING_LIMIT, k) for k in ("cause", "evidence", "fix")}
+    if body.get("confidence") not in CONFIDENCE:
+        raise ValueError(f"confidence has to be one of {', '.join(CONFIDENCE)}")
+    return {**finding, "confidence": body["confidence"]}
+
+
+def handler(log, write_token, read_token, keep_days, clock=time.time, update_token=None, allowed=None):
     class Handler(BaseHTTPRequestHandler):
         def reply(self, code, data):
             body = (json.dumps(data) + "\n").encode()
@@ -237,7 +294,17 @@ def handler(log, write_token, read_token, keep_days, clock=time.time):
             self.end_headers()
             self.wfile.write(body)
 
+        def handle(self):
+            # Checked before the request is read, so a refused address gets no answer at all
+            if allowed is not None and not any(ipaddress.ip_address(self.client_address[0]) in n for n in allowed):
+                print(f"turned away {self.client_address[0]}: not in ALLOWED_NETWORKS", flush=True)
+                return
+            super().handle()
+
         def allowed(self, token):
+            if not token:
+                self.reply(401, {"error": "wrong or missing token"})
+                return False
             given = self.headers.get("Authorization", "").encode()
             if hmac.compare_digest(given, f"Bearer {token}".encode()):
                 return True
@@ -262,22 +329,52 @@ def handler(log, write_token, read_token, keep_days, clock=time.time):
             rows = log.recent(now - hours * HOUR, now)
             for r in rows:
                 r["labels"], r["active"] = json.loads(r["labels"]), bool(r["active"])
+                r["finding"] = json.loads(r["finding"]) if r["finding"] else None
             self.reply(200, {"alerts": rows})
 
+        def body(self, limit):
+            size = int(self.headers.get("Content-Length") or 0)
+            if size > limit:
+                self.reply(413, {"error": "too big"})
+                return None
+            return self.rfile.read(size)
+
         def do_POST(self):
-            if urlsplit(self.path).path != "/grafana":
+            path = urlsplit(self.path).path
+            if action := ACTION.fullmatch(path):
+                return self.update(int(action[1]), action[2])
+            if path != "/grafana":
                 return self.reply(404, {"error": "not found"})
             if not self.allowed(write_token):
                 return
-            size = int(self.headers.get("Content-Length") or 0)
-            if size > 2**20:
-                return self.reply(413, {"error": "too big"})
+            if (data := self.body(2**20)) is None:
+                return
             try:
-                saved = log.add_grafana(json.loads(self.rfile.read(size)), clock())
+                saved = log.add_grafana(json.loads(data), clock())
             except (ValueError, TypeError, AttributeError) as e:
                 print(f"couldn't read a message from Grafana: {e}", flush=True)
                 return self.reply(400, {"error": "not a Grafana alert message"})
             self.reply(200, {"saved": saved})
+
+        def update(self, alert_id, action):
+            if not self.allowed(update_token):
+                return
+            if (data := self.body(16 * 1024)) is None:
+                return
+            try:
+                body = json.loads(data or b"{}")
+                if action == "handled":
+                    if not isinstance(body, dict):
+                        raise ValueError("send a JSON object")
+                    done = log.mark_handled(alert_id, clean(body.get("note"), NOTE_LIMIT, "note"), clock())
+                else:
+                    done = log.save_finding(alert_id, read_finding(body), clock())
+            except ValueError as e:  # json's errors are ValueErrors too
+                return self.reply(400, {"error": str(e)})
+            if not done:
+                return self.reply(404, {"error": f"there's no alert {alert_id}"})
+            print(f"alert {alert_id}: {'marked handled' if action == 'handled' else 'finding saved'}", flush=True)
+            self.reply(200, {"id": alert_id, action: True})
 
         def log_message(self, *args):
             pass
@@ -303,13 +400,15 @@ def main():
             send(config, *message)
             print("sent")
         return
-    # Both tokens are required, so a missing one stops the container instead of leaving the log open
-    write_token, read_token = env["WRITE_TOKEN"], env["READ_TOKEN"]
-    if not write_token or not read_token or write_token == read_token:
-        sys.exit("WRITE_TOKEN and READ_TOKEN must be set, and different")
+    # Every token is required, so a missing one stops the container instead of leaving the log open
+    tokens = [env.get(name, "") for name in ("WRITE_TOKEN", "READ_TOKEN", "UPDATE_TOKEN")]
+    if not all(tokens) or len(set(tokens)) < 3:
+        sys.exit("WRITE_TOKEN, READ_TOKEN and UPDATE_TOKEN must all be set, and all different")
+    allowed = [ipaddress.ip_network(n.strip()) for n in env.get("ALLOWED_NETWORKS", "127.0.0.0/8").split(",")]
     threading.Thread(target=scheduler, args=(log, config, tz), daemon=True).start()
-    print(f"listening on 9800, summary at {config['at']:%H:%M} {tz}", flush=True)
-    ThreadingHTTPServer(("", 9800), handler(log, write_token, read_token, config["keep_days"])).serve_forever()
+    print(f"listening on 9800, summary at {config['at']:%H:%M} {tz}, accepting {', '.join(map(str, allowed))}", flush=True)
+    ThreadingHTTPServer(("", 9800), handler(log, *tokens[:2], config["keep_days"], update_token=tokens[2],
+                                            allowed=allowed)).serve_forever()
 
 
 if __name__ == "__main__":

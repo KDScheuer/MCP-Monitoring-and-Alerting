@@ -141,11 +141,16 @@ services:
       NTFY_TOPIC: homelab-alerts
       SUMMARY_LINK: https://grafana.kscheuer.com/alerting/list
       DB: /data/alerts.db
+      # Grafana over this stack's network (Docker's own 172.16.0.0/12), its health check, and the alerts
+      # MCP server on the sre-bot LXC. Anything else gets no answer, even with a token.
+      ALLOWED_NETWORKS: 127.0.0.0/8,172.16.0.0/12,192.168.0.159/32
     volumes:
       - ../../services/alert-log:/app:ro
       # The database. A folder on the LXC owned by user 65534, made by hand once (see docs/notes.md).
       - /var/lib/alert-log:/data
-    # No published port: only Grafana reaches it, over this stack's own network
+    ports:
+      # For the alerts MCP server on sre-bot (Phase 7). Each caller has its own token and can only do its part.
+      - 9800:9800
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
