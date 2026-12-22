@@ -14,6 +14,8 @@ frontendPolicies:
   accessLog:
     add:
       client: apiKey.client
+      # The caller's own address, when it came through Traefik
+      from: request.headers["x-forwarded-for"]
     remove: [mcp.session.id]
 
 gateways:
@@ -25,6 +27,13 @@ gateways:
 mcp:
   prefixMode: always
   policies:
+    # Who may connect at all: Traefik (https://mcp.kscheuer.com) and containers on this LXC. Anything else on
+    # the LAN is refused before its key is read, so keys only travel over HTTPS or inside this LXC.
+    authorization:
+      rules:
+        - allow: string(source.address) == "192.168.0.120"
+        - allow: cidr("172.16.0.0/12").containsIP(source.address)
+
     # One key per client, sent as "Authorization: Bearer <key>". Only each key's SHA-256 hash is here, which
     # can't be turned back into the key; the keys are in /etc/sre/gateway-clients.env on sre-bot. A request
     # without a known key is refused. To cut one client off, remove its entry.

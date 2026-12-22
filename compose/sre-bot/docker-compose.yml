@@ -17,8 +17,10 @@ services:
       # Tokens the gateway sends to the servers behind it. Readable only by the gateway's user (65532).
       - /etc/sre/gateway:/etc/agentgateway-secrets:ro
     ports:
-      # MCP only from this LXC until each client has its own key (7.6). Then Traefik gets it (7.7).
+      # MCP: from this LXC, and from Traefik, which serves it as https://mcp.kscheuer.com. The gateway refuses
+      # every other address itself (mcp/gateway/config.yaml), so nothing on the LAN can skip Traefik's HTTPS.
       - 127.0.0.1:3000:3000
+      - 192.168.0.159:3000:3000
       # Metrics for Prometheus on the grafana LXC. Counts only, no requests or replies.
       - 15020:15020
       # Answers 200 once the gateway is ready, for Uptime Kuma (7.7)
