@@ -1,6 +1,7 @@
-# The image for the MCP servers written in Python (mcp/alerts, mcp/proxmox): Python and the MCP SDK, nothing
-# else. The code isn't in it: compose mounts each server's folder at /app, so a code change only restarts that
-# container. Changing requirements.txt rebuilds both servers' images, so they move to it together.
+# The image for the Python code on this LXC: the MCP servers (mcp/alerts, mcp/proxmox) and the nightly run
+# (services/nightly). Python, the MCP SDK and the Anthropic SDK, nothing else. The code isn't in it: compose
+# mounts each one's folder at /app, so a code change only restarts that container. Changing requirements.txt
+# rebuilds every image built from here, so they move to it together.
 FROM python:3.14.11-alpine
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONUNBUFFERED=1
 COPY requirements.txt /tmp/
