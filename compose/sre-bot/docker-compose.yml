@@ -1,0 +1,26 @@
+# The MCP platform on the sre-bot LXC (Phase 7). sre-deploy keeps it the same as main, like the grafana LXC.
+# The gateway is the only way in: MCP servers added later get no published ports, so clients can reach
+# them only through it, with its keys, limits and allow lists.
+name: sre-bot
+
+services:
+  # agentgateway: one MCP address for every client, in front of every MCP server. Config: mcp/gateway.
+  gateway:
+    image: cr.agentgateway.dev/agentgateway:v1.8.1
+    container_name: gateway
+    restart: unless-stopped
+    command: [-f, /etc/agentgateway/config.yaml]
+    volumes:
+      - ../../mcp/gateway:/etc/agentgateway:ro
+    ports:
+      # MCP only from this LXC until each client has its own key (7.6). Then Traefik gets it (7.7).
+      - 127.0.0.1:3000:3000
+      # Metrics for Prometheus on the grafana LXC. Counts only, no requests or replies.
+      - 15020:15020
+      # Answers 200 once the gateway is ready, for Uptime Kuma (7.7)
+      - 15021:15021
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # No healthcheck: the image has no shell or wget to run one. sre-deploy still waits 15 seconds
+    # after a deploy and rolls back if the gateway stops or restarts in that time.

@@ -1,0 +1,5 @@
+# The MCP gateway on the sre-bot LXC: requests, errors and time taken, by route
+- targets: ["192.168.0.159:15020"]
+  labels:
+    service: agentgateway
+    instance: sre-bot

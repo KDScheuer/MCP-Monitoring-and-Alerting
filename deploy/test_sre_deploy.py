@@ -32,6 +32,12 @@ services:
     healthcheck: {{test: [CMD, wget, -qO-, "http://127.0.0.1:8000/"], interval: 1s, retries: 4}}
 """
 APP = "from http.server import *\nHTTPServer(('', 8000), SimpleHTTPRequestHandler).serve_forever()\n"
+GATEWAY = """  gateway:
+    image: cr.agentgateway.dev/agentgateway:v1.8.1
+    command: [-f, /etc/agentgateway/config.yaml]
+    volumes: ["../../mcp/gateway:/etc/agentgateway:ro"]
+"""
+GATEWAY_CONFIG = 'config: {adminAddr: "off"}\ngateways: {default: {port: 3000}}\nmcp: {targets: []}\n'
 PROMETHEUS = "scrape_configs:\n  - job_name: x\n    file_sd_configs: [{files: [/etc/prometheus/targets/*.yml]}]\n"
 
 
@@ -78,7 +84,8 @@ class StackTest(unittest.TestCase):
         self.state.mkdir()
         (self.state / "state.json").write_text(json.dumps({"good": self.good}))
         self.env = {**os.environ, "DEPLOY_DIR": str(self.live), "DEPLOY_STATE": str(self.state), "DEPLOY_HEALTH_TIMEOUT": "40",
-                    "DEPLOY_SETTLE": "3", "NTFY_URL": f"http://127.0.0.1:{ntfy.server_port}/", "NTFY_TOKEN": "x"}
+                    "DEPLOY_SETTLE": "3", "NTFY_URL": f"http://127.0.0.1:{ntfy.server_port}/", "NTFY_TOKEN": "x",
+                    "DEPLOY_HOST": "testbox"}
         self.addCleanup(lambda: sh("docker", "compose", "-p", self.project, "down", "--volumes", "--timeout", "1"))
         sh("docker", "compose", "-f", self.live / "compose/grafana/docker-compose.yml", "up", "-d", "--wait")
 
@@ -99,11 +106,13 @@ class StackTest(unittest.TestCase):
         return p.stdout
 
     def title(self):
-        return [m[0] for m in self.messages]
+        for m in self.messages:
+            self.assertTrue(m[0].endswith(" on testbox"), m[0])  # every message says which machine
+        return [m[0].removesuffix(" on testbox") for m in self.messages]
 
     def containers(self):
         ids = sh("docker", "compose", "-p", self.project, "ps", "-aq").split()
-        return {c["Config"]["Labels"]["com.docker.compose.service"]: (c["Id"], c["State"]["StartedAt"], c["State"]["Health"]["Status"])
+        return {c["Config"]["Labels"]["com.docker.compose.service"]: (c["Id"], c["State"]["StartedAt"], c["State"].get("Health", {}).get("Status"))
                 for c in json.loads(sh("docker", "inspect", *ids))}
 
     def running_commit(self):
@@ -173,6 +182,22 @@ class BadChanges(StackTest):
         self.deploy()
         self.assertEqual((self.title(), self.running_commit()), (["Deploy rejected"], fixed))
 
+
+class Gateway(StackTest):
+    def test_gateway_config_is_checked_before_it_goes_live(self):
+        start = self.containers()
+        stack = "compose/grafana/docker-compose.yml"
+        self.merge("Add a gateway with a typo", {stack: self.files[stack] + GATEWAY,
+                                                 "mcp/gateway/config.yaml": GATEWAY_CONFIG.replace("port", "prot")})
+        self.deploy()
+        self.assertEqual(self.title(), ["Deploy rejected"])
+        self.assertIn("The gateway config isn't valid", self.messages[0][2])
+        self.assertEqual((self.running_commit(), self.containers()), (self.good, start))
+
+        fixed = self.merge("Fix the typo", {"mcp/gateway/config.yaml": GATEWAY_CONFIG})
+        self.deploy()
+        self.assertEqual((self.title(), self.running_commit()), (["Deployed"], fixed))
+        self.assertIn("gateway", self.containers())  # no healthcheck, so the settle time is what checks it
 
 class Rollbacks(StackTest):
     def check_rolled_back(self, start):
