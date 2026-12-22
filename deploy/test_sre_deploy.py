@@ -38,6 +38,17 @@ GATEWAY = """  gateway:
     volumes: ["../../mcp/gateway:/etc/agentgateway:ro"]
 """
 GATEWAY_CONFIG = 'config: {adminAddr: "off"}\ngateways: {default: {port: 3000}}\nmcp: {targets: []}\n'
+BUILT = """  built:
+    build: ../../mcp/built
+    image: {project}-built
+    command: [python, -B, /app/app.py]
+    volumes: ["../../mcp/built:/app:ro"]
+    healthcheck: {{test: [CMD, wget, -qO-, "http://127.0.0.1:8000/"], interval: 1s, retries: 4}}
+"""
+DOCKERFILE = "FROM python:3.14.11-alpine\nRUN echo {version} > /version\n"
+# Passes only in the image built from the matching Dockerfile, so it shows the tests ran in the new image
+BUILT_TEST = ("import unittest\nclass T(unittest.TestCase):\n"
+              "    def test(self): self.assertEqual(open('/version').read(), '{version}\\n')\n")
 PROMETHEUS = "scrape_configs:\n  - job_name: x\n    file_sd_configs: [{files: [/etc/prometheus/targets/*.yml]}]\n"
 
 
@@ -198,6 +209,47 @@ class Gateway(StackTest):
         self.deploy()
         self.assertEqual((self.title(), self.running_commit()), (["Deployed"], fixed))
         self.assertIn("gateway", self.containers())  # no healthcheck, so the settle time is what checks it
+
+class Built(StackTest):
+    def built(self, version):
+        return {"mcp/built/Dockerfile": DOCKERFILE.format(version=version),
+                "mcp/built/test_app.py": BUILT_TEST.format(version=version)}
+
+    def version(self):
+        return sh("docker", "compose", "-p", self.project, "exec", "-T", "built", "cat", "/version")
+
+    def test_built_images_are_checked_and_follow_the_commit(self):
+        self.addCleanup(lambda: subprocess.run(["docker", "image", "rm", "-f", f"{self.project}-built"], capture_output=True))
+        stack = "compose/grafana/docker-compose.yml"
+        start = self.containers()
+        self.merge("Add a built service", {stack: self.files[stack] + BUILT.format(project=self.project),
+                                           "mcp/built/app.py": APP, **self.built("v1")})
+        self.deploy()
+        self.assertEqual(self.title(), ["Deployed"])
+        self.assertEqual(self.version(), "v1")
+        self.assertEqual(self.containers()["prometheus"], start["prometheus"])
+
+        good = self.merge("New image", self.built("v2"))
+        self.deploy()
+        self.assertEqual((self.title(), self.version()), (["Deployed"], "v2"))
+        running = self.containers()["built"]
+
+        mistakes = {
+            "A container image couldn't be built": {"mcp/built/Dockerfile": "FROM python:3.14.11-alpine\nRUN false\n"},
+            "The tests for built failed": {"mcp/built/Dockerfile": DOCKERFILE.format(version="v3")},
+        }
+        for reason, files in mistakes.items():
+            with self.subTest(reason):
+                self.merge("Mistake", files)
+                self.deploy()
+                self.assertEqual(self.title(), ["Deploy rejected"])
+                self.assertIn(reason, self.messages[0][2])
+                self.assertEqual((self.running_commit(), self.containers()["built"], self.version()), (good, running, "v2"))
+
+        fixed = self.merge("Fix", self.built("v3"))
+        self.deploy()
+        self.assertEqual((self.title(), self.running_commit(), self.version()), (["Deployed"], fixed, "v3"))
+
 
 class Rollbacks(StackTest):
     def check_rolled_back(self, start):
