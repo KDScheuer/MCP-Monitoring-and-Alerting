@@ -10,8 +10,12 @@ services:
     container_name: gateway
     restart: unless-stopped
     command: [-f, /etc/agentgateway/config.yaml]
+    # SESSION_KEY: encrypts MCP session IDs. The gateway can't write a generated one into its read-only config.
+    env_file: /etc/sre/gateway.env
     volumes:
       - ../../mcp/gateway:/etc/agentgateway:ro
+      # Tokens the gateway sends to the servers behind it. Readable only by the gateway's user (65532).
+      - /etc/sre/gateway:/etc/agentgateway-secrets:ro
     ports:
       # MCP only from this LXC until each client has its own key (7.6). Then Traefik gets it (7.7).
       - 127.0.0.1:3000:3000
@@ -24,3 +28,31 @@ services:
     security_opt: ["no-new-privileges:true"]
     # No healthcheck: the image has no shell or wget to run one. sre-deploy still waits 15 seconds
     # after a deploy and rolls back if the gateway stops or restarts in that time.
+
+  # Grafana's own MCP server: metrics, logs, dashboards and alerts, read-only. No published port, so only
+  # the gateway can reach it. Its Grafana service account is a Viewer, so Grafana refuses changes too.
+  mcp-grafana:
+    image: grafana/mcp-grafana:2.10.0
+    container_name: mcp-grafana
+    restart: unless-stopped
+    # The image's own entrypoint adds --transport sse, so the whole command is set here
+    entrypoint: [/app/mcp-grafana]
+    command:
+      - --transport=streamable-http
+      - --address=0.0.0.0:8000
+      # Only the gateway calls it, by this name (it sends the Host header without the port)
+      - --allowed-hosts=mcp-grafana,mcp-grafana:8000
+      # Every tool's description is sent with each request, so only what's needed is on
+      - --enabled-tools=search,datasource,prometheus,loki,alerting,dashboard
+      - --disable-write
+      # Don't send anonymous usage reports off the LAN
+      - --usage-stats=disabled
+    # GRAFANA_SERVICE_ACCOUNT_TOKEN, for the Viewer service account mcp-grafana. MCP_GRAFANA_SERVER_TOKEN,
+    # which callers must send: only the gateway has it, so nothing else on the network can call a tool.
+    env_file: /etc/sre/mcp-grafana.env
+    environment:
+      GRAFANA_URL: http://192.168.0.158:3000
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # No healthcheck, for the same reason as the gateway: no shell or wget in the image
