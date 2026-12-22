@@ -58,10 +58,11 @@ services:
     # No healthcheck, for the same reason as the gateway: no shell or wget in the image
 
   # The alerts MCP server (mcp/alerts): reads the alert log on the grafana LXC, marks alerts handled and
-  # attaches findings. Its image is built here, because it needs the MCP SDK. The code is mounted, so a
-  # code change is a restart, not a rebuild. No published port, like mcp-grafana.
+  # attaches findings. Its image (mcp/image: Python and the MCP SDK) is built here from the same files as
+  # mcp-proxmox's. Each has its own name, since compose can't build one image name for two services. The
+  # code is mounted, so a code change is a restart, not a rebuild. No published port.
   mcp-alerts:
-    build: ../../mcp/alerts
+    build: ../../mcp/image
     image: sre-bot/mcp-alerts
     container_name: mcp-alerts
     restart: unless-stopped
@@ -74,6 +75,41 @@ services:
       ALERT_LOG_URL: http://192.168.0.158:9800
     volumes:
       - ../../mcp/alerts:/app:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+
+  # The proxmox MCP server (mcp/proxmox): the cluster's guests and nodes, and the jobs Proxmox ran, read-only.
+  # Built from the same files as mcp-alerts' image. No published port.
+  mcp-proxmox:
+    build: ../../mcp/image
+    image: sre-bot/mcp-proxmox
+    container_name: mcp-proxmox
+    restart: unless-stopped
+    command: [python, -B, /app/mcp_proxmox.py]
+    # PVE_TOKEN_ID and PVE_TOKEN_SECRET: the token sre-bot@pve!mcp, with the PVEAuditor role, so Proxmox
+    # refuses any change. SERVER_TOKEN, which callers must send: only the gateway has it.
+    env_file: /etc/sre/mcp-proxmox.env
+    environment:
+      # Asked in this order; the first that answers is used
+      PVE_NODES: node1,node2,node3
+      # Check the nodes' certificates against the cluster's own CA, like pve-exporter
+      PVE_CA: /etc/ssl/pve-root-ca.pem
+    volumes:
+      - ../../mcp/proxmox:/app:ro
+      - /etc/sre/pve-root-ca.pem:/etc/ssl/pve-root-ca.pem:ro
+    extra_hosts:
+      # The nodes' certificates are valid for these names, not their IPs
+      - node1:192.168.0.101
+      - node2:192.168.0.102
+      - node3:192.168.0.103
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

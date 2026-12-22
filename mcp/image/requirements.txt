@@ -1,4 +1,4 @@
-# Every package the alerts MCP server's image installs, each pinned with its hashes, so pip refuses a
+# Every package the Python MCP servers' image installs, each pinned with its hashes, so pip refuses a
 # package that changed on PyPI. Generated from requirements.in; to upgrade, change the version there, then:
 #   pip install pip-tools && pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url
 annotated-types==0.8.0 \
