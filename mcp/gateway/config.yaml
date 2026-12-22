@@ -13,7 +13,7 @@ gateways:
     port: 3000
 
 # Every MCP server below is served as one at /mcp, each tool named after its server (grafana_...).
-# Still to come: 7.4 alerts, 7.5 proxmox.
+# Still to come: 7.5 proxmox.
 mcp:
   prefixMode: always
   targets:
@@ -26,3 +26,12 @@ mcp:
         backendAuth:
           key:
             file: /etc/agentgateway-secrets/mcp-grafana.token
+    # The alert log: list alerts, mark one handled, attach a finding (compose/sre-bot, mcp-alerts)
+    - name: alerts
+      mcp:
+        host: http://mcp-alerts:8000/mcp
+      policies:
+        # mcp-alerts refuses calls without this token, which only the gateway has
+        backendAuth:
+          key:
+            file: /etc/agentgateway-secrets/mcp-alerts.token

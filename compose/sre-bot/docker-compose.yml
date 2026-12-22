@@ -56,3 +56,31 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     # No healthcheck, for the same reason as the gateway: no shell or wget in the image
+
+  # The alerts MCP server (mcp/alerts): reads the alert log on the grafana LXC, marks alerts handled and
+  # attaches findings. Its image is built here, because it needs the MCP SDK. The code is mounted, so a
+  # code change is a restart, not a rebuild. No published port, like mcp-grafana.
+  mcp-alerts:
+    build: ../../mcp/alerts
+    image: sre-bot/mcp-alerts
+    container_name: mcp-alerts
+    restart: unless-stopped
+    command: [python, -B, /app/mcp_alerts.py]
+    # ALERT_LOG_READ_TOKEN and ALERT_LOG_UPDATE_TOKEN, the alert log's tokens for reading and for marking
+    # handled or saving findings; neither can add or delete alerts. SERVER_TOKEN, which callers must send:
+    # only the gateway has it.
+    env_file: /etc/sre/mcp-alerts.env
+    environment:
+      ALERT_LOG_URL: http://192.168.0.158:9800
+    volumes:
+      - ../../mcp/alerts:/app:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
