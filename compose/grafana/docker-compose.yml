@@ -181,11 +181,17 @@ services:
       LOKI_URL: http://loki:3100
       # Only machines on the LAN may send
       ALLOWED_NETWORKS: 192.168.0.0/24
+      # The NAS sends syslog from DSM's Log Center, and only the NAS may
+      SYSLOG_PORT: "1514"
+      SYSLOG_ALLOWED: 192.168.0.201/32
     volumes:
       - ../../services/log-receiver:/app:ro
     ports:
       # The LAN sends logs here. Nothing can be read back from it except line counts on /metrics.
       - 19532:19532
+      # Syslog from the NAS. Not 514: the receiver doesn't run as root.
+      - 1514:1514/tcp
+      - 1514:1514/udp
     depends_on: [loki]
     read_only: true
     cap_drop: [ALL]

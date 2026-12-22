@@ -6,10 +6,14 @@ So this answers 200 only after Loki has stored the lines. If Loki can't be reach
 sender stops, systemd starts it again, and it sends the same lines again. Nothing is lost while Loki or
 this receiver is down, as long as the machine still has the lines in its own journal.
 
+The NAS can't run that sender, so it sends syslog instead (TCP or UDP, RFC 3164 or 5424, to SYSLOG_PORT).
+Syslog senders don't wait for an answer, so those lines wait in memory until Loki has them (SyslogQueue).
+
 Why not systemd-journal-remote and Alloy: they save the lines in one journal file per machine, and reading
 several of those files live skips lines that arrive a few seconds late (todo 6.3).
 
-Each line gets these labels: host, service_name, level, container (Docker only) and source="journal".
+Each line gets these labels: host, service_name, level, container (Docker only) and source ("journal" or
+"syslog").
 GET /metrics shows how many lines came from each host and service, and how many look like a problem
 (PROBLEMS), for Prometheus. The 8am summary compares those counts with their usual level (todo 6.10).
 
@@ -17,10 +21,12 @@ Secrets and personal details are hidden before anything is stored (see MASKS). T
 MCP tools that send them to the Claude API, so what isn't stored can't leak from there.
 """
 import collections
+import datetime
 import ipaddress
 import json
 import os
 import re
+import socketserver
 import struct
 import threading
 import time
@@ -34,6 +40,7 @@ SESSION = re.compile(r"session-.+\.scope")  # every SSH login is its own unit; c
 MAX_FIELD = 4 * 2**20  # a single journal field bigger than this is not a log line
 MAX_LINE = 64 * 2**10  # longer lines are cut, so one runaway line can't fill Loki
 BATCH_LINES, BATCH_BYTES = 2000, 2**20
+SYSLOG_WAITING = 50000  # syslog lines kept while Loki is down; past this the oldest are dropped
 
 HIDDEN = "<hidden>"
 SECRET_WORDS = r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?|session[_-]?id|signature)"
@@ -234,6 +241,66 @@ def to_loki(entry, found=None):
     return labels, f"{int(entry['__REALTIME_TIMESTAMP'])}000", line
 
 
+# <PRI>1 TIMESTAMP HOST APP PROCID MSGID [STRUCTURED-DATA] MSG  (RFC 5424)
+SYSLOG_5424 = re.compile(r'<(\d{1,3})>1 (\S+) (\S+) (\S+) \S+ \S+ (?:-|(?:\[(?:[^\]\\"]|\\.|"(?:[^"\\]|\\.)*")*\])+)(?: (.*))?\Z', re.S)
+# <PRI>Mmm dd hh:mm:ss HOST TAG[PID]: MSG  (RFC 3164, also called BSD)
+SYSLOG_3164 = re.compile(r"<(\d{1,3})>(?:[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d )?(?:([^\s:]+) )?([^\s:\[]+)(?:\[\d+\])?: ?(.*)\Z", re.S)
+SYSLOG_PRI = re.compile(r"<(\d{1,3})>(.*)\Z", re.S)
+
+
+def from_syslog(data, sender, found=None, now=None):
+    """(labels, timestamp, line) for one syslog message, like to_loki. None if it has no text."""
+    raw = data.decode("utf-8", "replace").strip("\r\n\0 ").lstrip("\ufeff")
+    now = time.time() if now is None else now
+    when, host, app = now, None, None
+    if m := SYSLOG_5424.match(raw):
+        pri, stamp, host, app, message = m[1], m[2], m[3], m[4], (m[5] or "").lstrip("\ufeff")
+        try:  # the sender's own time, unless its clock is clearly wrong
+            t = datetime.datetime.fromisoformat(stamp).timestamp()
+            when = t if abs(t - now) < 86400 else now
+        except ValueError:
+            pass
+    elif m := SYSLOG_3164.match(raw):  # no year or time zone in this format, so the time it arrived is used
+        pri, host, app, message = m[1], m[2], m[3], m[4]
+    elif m := SYSLOG_PRI.match(raw):
+        pri, message = m[1], m[2]
+    else:
+        pri, message = "13", raw
+    message = message.strip()
+    if not message:
+        return None
+    severity = int(pri) % 8 if int(pri) < 192 else None
+    labels = {
+        "source": "syslog",
+        "host": (host if host and host != "-" else sender).lower(),
+        "service_name": (app if app and app != "-" else "unknown").lower(),
+        "level": LEVELS[severity] if severity is not None else "unknown",
+    }
+    return labels, str(int(when * 1e9)), mask(COLOURS.sub("", message), found)[:MAX_LINE]
+
+
+def syslog_frames(rfile):
+    """Messages from a syslog TCP stream: either "LENGTH message" (RFC 6587 octet counting) or one per line."""
+    while first := rfile.read(1):
+        start = first
+        if first.isdigit():
+            while (c := rfile.read(1)).isdigit() and len(start) < 9:
+                start += c
+            if c == b" " and rfile.peek(1)[:1] == b"<":  # every syslog message starts with <
+                size = int(start)
+                if size > MAX_FIELD:
+                    return
+                yield rfile.read(size)
+                continue
+            start += c  # just a line that starts with a number
+        line = start if start.endswith(b"\n") else start + rfile.readline(MAX_LINE)
+        if not line.endswith(b"\n"):  # too long: keep the start, skip the rest of the line
+            while (more := rfile.readline(MAX_LINE)) and not more.endswith(b"\n"):
+                pass
+        if line.strip(b"\r\n\0 "):
+            yield line
+
+
 class Loki:
     def __init__(self, url, stats):
         self.url = url.rstrip("/") + "/loki/api/v1/push"
@@ -269,7 +336,8 @@ class Stats:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.lines, self.last, self.other = {}, {}, {"refused": 0, "loki_errors": 0, "bad_requests": 0, "turned_away": 0}
+        self.lines, self.last, self.other = {}, {}, {"refused": 0, "loki_errors": 0, "bad_requests": 0, "turned_away": 0,
+                                                     "syslog_dropped": 0}
         self.hidden = {name: 0 for name, _, _ in MASKS}
         self.by_service, self.problems = {}, {}  # (host, service, level or kind) -> lines
 
@@ -310,7 +378,8 @@ class Stats:
                     "# TYPE log_receiver_last_line_timestamp_seconds gauge"]
             out += [f'log_receiver_last_line_timestamp_seconds{{host="{esc(h)}"}} {t:.3f}' for h, t in sorted(self.last.items())]
             helps = {"refused": "Lines Loki refused for good, such as lines older than 7 days.",
-                     "loki_errors": "Requests answered 503 because Loki couldn't be reached. The sender tries again.",
+                     "loki_errors": "Times Loki couldn't be reached. Journal senders get a 503 and try again; syslog lines wait.",
+                     "syslog_dropped": "Syslog lines dropped because Loki was down so long that too many were waiting.",
                      "bad_requests": "Requests that weren't in the journal export format.",
                      "turned_away": "Requests from addresses that aren't allowed."}
             out += ["# HELP log_receiver_service_lines_total Log lines stored, by host, service and level. "
@@ -423,6 +492,85 @@ def handler(loki, stats, allowed):
     return Handler
 
 
+class SyslogQueue:
+    """Syslog lines wait here until Loki has stored them, because syslog senders don't wait for an answer."""
+
+    def __init__(self, loki, stats, limit=SYSLOG_WAITING):
+        self.loki, self.stats, self.limit = loki, stats, limit
+        self.lock, self.waiting, self.down = threading.Lock(), collections.deque(), False
+
+    def add(self, data, sender):
+        found = collections.Counter()
+        if line := from_syslog(data, sender, found):
+            with self.lock:
+                if len(self.waiting) >= self.limit:
+                    self.waiting.popleft()
+                    self.stats.add("syslog_dropped")
+                self.waiting.append((line, found))
+
+    def flush(self):
+        """Send everything waiting. False if Loki is down; the lines stay for next time."""
+        while True:
+            batch, size = [], 0
+            with self.lock:
+                while self.waiting and len(batch) < BATCH_LINES and size < BATCH_BYTES:
+                    batch.append(self.waiting.popleft())
+                    size += len(batch[-1][0][2])
+            if not batch:
+                return True
+            lines = [line for line, _ in batch]
+            try:
+                kept = self.loki.push(lines)
+            except LokiDown as e:
+                with self.lock:
+                    self.waiting.extendleft(reversed(batch))
+                self.stats.add("loki_errors")
+                if not self.down:  # said once, not every 10 seconds
+                    print(f"syslog lines are waiting: {e}", flush=True)
+                self.down = True
+                return False
+            if self.down:
+                print("Loki is back, sending the syslog lines that waited", flush=True)
+                self.down = False
+            if kept:
+                self.stats.received(lines)
+            self.stats.masked(sum((f for _, f in batch), collections.Counter()))
+
+    def run(self):
+        while True:
+            time.sleep(1 if self.flush() else 10)
+
+
+def syslog_servers(port, allowed, queue, stats):
+    """A TCP and a UDP server for syslog on the same port."""
+    def ok(address):
+        if any(ipaddress.ip_address(address) in net for net in allowed):
+            return True
+        stats.add("turned_away")
+        return False
+
+    class Stream(socketserver.StreamRequestHandler):
+        timeout = 900  # senders keep the connection open; drop it after 15 minutes of silence
+
+        def handle(self):
+            if ok(self.client_address[0]):
+                try:
+                    for message in syslog_frames(self.rfile):
+                        queue.add(message, self.client_address[0])
+                except OSError:  # the sender went away or went quiet; it connects again
+                    pass
+
+    class Datagram(socketserver.BaseRequestHandler):
+        def handle(self):
+            if ok(self.client_address[0]):
+                queue.add(self.request[0], self.client_address[0])
+
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    tcp = socketserver.ThreadingTCPServer(("", port), Stream)
+    tcp.daemon_threads = True
+    return tcp, socketserver.UDPServer(("", port), Datagram)
+
+
 def main():
     env = os.environ
     allowed = [ipaddress.ip_network(n.strip()) for n in env.get("ALLOWED_NETWORKS", "192.168.0.0/24").split(",")]
@@ -430,6 +578,13 @@ def main():
     loki = Loki(env.get("LOKI_URL", "http://loki:3100"), stats)
     port = int(env.get("PORT", "19532"))
     print(f"listening on {port}, storing in {loki.url}, accepting {', '.join(map(str, allowed))}", flush=True)
+    if syslog_port := int(env.get("SYSLOG_PORT", "1514")):
+        syslog_allowed = [ipaddress.ip_network(n.strip()) for n in env.get("SYSLOG_ALLOWED", "192.168.0.0/24").split(",")]
+        queue = SyslogQueue(loki, stats)
+        for server in syslog_servers(syslog_port, syslog_allowed, queue, stats):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=queue.run, daemon=True).start()
+        print(f"syslog on {syslog_port} (TCP and UDP), accepting {', '.join(map(str, syslog_allowed))}", flush=True)
     ThreadingHTTPServer(("", port), handler(loki, stats, allowed)).serve_forever()
 
 
