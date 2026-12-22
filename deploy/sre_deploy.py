@@ -9,6 +9,10 @@ A systemd timer runs it every 5 minutes. When main has a new commit, it:
 It sends an ntfy message, titled with this machine's name, when something changed or failed. A commit
 that failed isn't tried again: merge a fix and it picks that up. It only applies STACK (below), which
 deploy/install.sh sets for each LXC, so changes to this script itself have to be installed by hand.
+
+A service can have an image built from the repo (`build:` in the compose file). It's built while the commit
+is checked, so its tests run in the new image, and built again when applied, so the running image always
+matches the running commit, also after a rollback.
 """
 import fcntl
 import json
@@ -89,7 +93,8 @@ def in_container(why, service, *cmd, options=()):
 
 def validate(root):
     stack = services(root)
-    compose("A container image couldn't be downloaded", "pull", "--quiet", "--policy", "missing", root=root)
+    compose("A container image couldn't be downloaded", "pull", "--quiet", "--policy", "missing", "--ignore-buildable", root=root)
+    compose("A container image couldn't be built", "build", "--quiet", root=root)
     if "prometheus" in stack:
         in_container("The Prometheus config isn't valid", stack["prometheus"],
                      "check", "config", "/etc/prometheus/prometheus.yml", options=("--entrypoint", "promtool"))
@@ -98,7 +103,7 @@ def validate(root):
                      "-f", "/etc/agentgateway/config.yaml", "--validate-only")
     for name, service in stack.items():
         for inside, folder in service["mounts"].items():
-            if folder.startswith(("exporters/", "services/")) and list((root / folder).glob("test_*.py")):
+            if folder.startswith(("exporters/", "services/", "mcp/")) and list((root / folder).glob("test_*.py")):
                 in_container(f"The tests for {name} failed", service, "python", "-B", "-m", "unittest",
                              options=("--user", "65534:65534", "--workdir", inside))
     for file in (root / "grafana").rglob("*.json"):
@@ -130,7 +135,7 @@ def reload_prometheus():
 
 def apply(commit, changed):
     git("The files couldn't be updated", "checkout", "--quiet", "--force", "--detach", commit)
-    up = ("up", "--detach", "--wait", "--wait-timeout", HEALTH_TIMEOUT, "--remove-orphans")
+    up = ("up", "--detach", "--build", "--wait", "--wait-timeout", HEALTH_TIMEOUT, "--remove-orphans")
     compose("A container didn't start or isn't healthy", *up)
     names = affected(services(LIVE), changed)
     restart = [n for n in names if n != "prometheus"]
