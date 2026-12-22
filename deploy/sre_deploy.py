@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Keeps the monitoring stack on this LXC the same as the main branch on GitHub.
+"""Keeps the Docker Compose stack on this LXC the same as the main branch on GitHub.
 
 A systemd timer runs it every 5 minutes. When main has a new commit, it:
   1. Checks the commit in a separate folder, so a mistake never reaches the running stack.
   2. Applies it, and reloads or restarts only the containers whose files changed.
   3. Checks that every container is healthy. If not, it goes back to the last good commit.
 
-It sends an ntfy message when something changed or failed. A commit that failed isn't tried again:
-merge a fix and it picks that up. It only applies STACK (below), so changes for other machines, and
-to this script itself, have to be installed by hand.
+It sends an ntfy message, titled with this machine's name, when something changed or failed. A commit
+that failed isn't tried again: merge a fix and it picks that up. It only applies STACK (below), which
+deploy/install.sh sets for each LXC, so changes to this script itself have to be installed by hand.
 """
 import fcntl
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -24,6 +25,7 @@ LIVE = Path(env("DEPLOY_DIR", "/opt/sre-bot"))
 CANDIDATE = Path(f"{LIVE}.candidate")
 STATE = Path(env("DEPLOY_STATE", "/var/lib/sre-deploy")) / "state.json"
 STACK = env("DEPLOY_STACK", "compose/grafana/docker-compose.yml")
+HOST = env("DEPLOY_HOST") or socket.gethostname()
 HEALTH_TIMEOUT = env("DEPLOY_HEALTH_TIMEOUT", "180")  # seconds for containers to become healthy
 SETTLE = float(env("DEPLOY_SETTLE", "15"))  # then they must stay up this long without a restart
 BY_HAND = ("deploy/", "proxmox/", "compose/adguard-exporter/")
@@ -53,6 +55,7 @@ def compose(why, *args, root=LIVE):
 
 
 def notify(title, text, priority="default"):
+    title = f"{title} on {HOST}"
     print(f"{title}: {text}", flush=True)
     if not env("NTFY_URL"):
         return
@@ -90,6 +93,9 @@ def validate(root):
     if "prometheus" in stack:
         in_container("The Prometheus config isn't valid", stack["prometheus"],
                      "check", "config", "/etc/prometheus/prometheus.yml", options=("--entrypoint", "promtool"))
+    if "gateway" in stack:  # agentgateway refuses unknown fields, so this catches typos too
+        in_container("The gateway config isn't valid", stack["gateway"],
+                     "-f", "/etc/agentgateway/config.yaml", "--validate-only")
     for name, service in stack.items():
         for inside, folder in service["mounts"].items():
             if folder.startswith(("exporters/", "services/")) and list((root / folder).glob("test_*.py")):
@@ -160,7 +166,7 @@ def deploy(state):
     except Failed:
         state["fetch_failures"] = state.get("fetch_failures", 0) + 1
         if state["fetch_failures"] == 12:  # about an hour
-            notify("Deploys paused", "GitHub hasn't been reachable for an hour. The monitoring stack is still running.")
+            notify("Deploys paused", "GitHub hasn't been reachable for an hour. The running containers are unchanged.")
         return
     state["fetch_failures"] = 0
     good, new = state["good"], git("The new commit couldn't be read", "rev-parse", "origin/main")
@@ -191,7 +197,7 @@ def deploy(state):
             apply(good, changed)
         except Exception as e2:
             print(f"rollback failed: {e2!r}", flush=True)
-            notify("Deploy AND rollback failed", f"{label}\n{why}. The monitoring stack needs a person to look at it.", "urgent")
+            notify("Deploy AND rollback failed", f"{label}\n{why}. The containers on this LXC need a person to look at them.", "urgent")
         else:
             notify("Deploy rolled back", f"{label}\n{why}. The last good version is running again.", "high")
         return

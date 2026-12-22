@@ -1,5 +1,5 @@
 [Unit]
-Description=Apply new commits on main to the monitoring stack
+Description=Apply new commits on main to the containers on this LXC
 Wants=network-online.target
 After=network-online.target docker.service
 

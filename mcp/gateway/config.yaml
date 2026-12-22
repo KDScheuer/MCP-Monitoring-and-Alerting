@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+# agentgateway v1.8.1. Every field: https://github.com/agentgateway/agentgateway/blob/v1.8.1/schema/config.md
+# sre-deploy checks this file with `agentgateway --validate-only` before it goes live, and unknown
+# fields are refused, so a typo can't slip through.
+config:
+  # The admin UI can change the config, which would skip the PR. Keep it off.
+  adminAddr: "off"
+  statsAddr: 0.0.0.0:15020
+  readinessAddr: 0.0.0.0:15021
+
+gateways:
+  default:
+    port: 3000
+
+# Every MCP server below is served as one at /mcp, each tool named after its server.
+# None yet: 7.3 adds mcp-grafana, 7.4 alerts, 7.5 proxmox. Until then /mcp answers 503.
+mcp:
+  prefixMode: always
+  targets: []
