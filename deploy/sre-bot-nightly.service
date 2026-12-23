@@ -1,0 +1,16 @@
+# The nightly SRE bot run on the sre-bot LXC (todo 11.3). Not part of install.sh, which every LXC runs:
+#   install -m 644 deploy/sre-bot-nightly.service deploy/sre-bot-nightly.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now sre-bot-nightly.timer
+# To run it now:  systemctl start sre-bot-nightly   (the report is in journalctl -u sre-bot-nightly too)
+[Unit]
+Description=Nightly SRE bot: triage, then Claude looks into each case
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# sre-deploy's lock: no deploy starts while this runs (it tries again 5 minutes later), and a second run
+# waits for the first. It waits up to 30 minutes for a deploy to finish.
+ExecStart=/usr/bin/flock --timeout 1800 /var/lib/sre-deploy/lock \
+  /usr/bin/docker compose -f /opt/sre-bot/compose/sre-bot/docker-compose.yml run --rm --no-deps nightly
+TimeoutStartSec=1h

@@ -1,0 +1,11 @@
+[Unit]
+Description=Start the nightly SRE bot run at 4am, before the 8am summary
+
+[Timer]
+# The 8am summary uses this timezone too (compose/grafana, alert-log)
+OnCalendar=*-*-* 04:00:00 America/Boise
+# If the LXC was off at 4am, run once when it's back
+Persistent=true
+
+[Install]
+WantedBy=timers.target
