@@ -240,7 +240,7 @@ class Timing(unittest.TestCase):
                 scheduler(log, {"at": self.at, "keep_days": 90}, TZ, clock=lambda: start, sleep=sleep)
             self.assertEqual(log.get("last_summary"), wanted)
 
-    def test_a_sent_summary_pings_healthchecks(self):
+    def test_a_sent_summary_pings_uptime_kuma(self):
         import alert_log
         sent, pinged = [], []
         self.addCleanup(setattr, alert_log, "send", alert_log.send)
@@ -258,16 +258,16 @@ class Timing(unittest.TestCase):
             log = Log(":memory:")
             log.set("last_summary", "2026-12-20")
             with self.assertRaises(RuntimeError):
-                scheduler(log, {"at": self.at, "keep_days": 90, "healthcheck_url": "https://hc.example/x"}, TZ,
+                scheduler(log, {"at": self.at, "keep_days": 90, "push_url": "http://kuma.example/api/push/x"}, TZ,
                           clock=lambda: NOW + 60, sleep=sleep)
         self.assertEqual(len(sent), 1)
-        self.assertEqual(pinged, ["https://hc.example/x"])  # only after a summary that went out
+        self.assertEqual(pinged, ["http://kuma.example/api/push/x"])  # only after a summary that went out
 
     def test_ping(self):
         import alert_log
         got = []
 
-        class Healthchecks(BaseHTTPRequestHandler):
+        class Kuma(BaseHTTPRequestHandler):
             def do_POST(self):
                 got.append(self.path)
                 self.send_response(200)
@@ -275,15 +275,15 @@ class Timing(unittest.TestCase):
 
             def log_message(self, *args):
                 pass
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Healthchecks)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Kuma)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        alert_log.ping(f"http://127.0.0.1:{server.server_port}/ping/abc")
-        self.assertEqual(got, ["/ping/abc"])
+        alert_log.ping(f"http://127.0.0.1:{server.server_port}/api/push/abc?status=up&msg=OK")
+        self.assertEqual(got, ["/api/push/abc?status=up&msg=OK"])
         alert_log.ping("")  # not set up: nothing happens
-        alert_log.ping("http://127.0.0.1:1/ping/abc")  # unreachable: printed, not raised
-        self.assertEqual(got, ["/ping/abc"])
+        alert_log.ping("http://127.0.0.1:1/api/push/abc")  # unreachable: printed, not raised
+        self.assertEqual(got, ["/api/push/abc?status=up&msg=OK"])
 
 
 class Api(unittest.TestCase):

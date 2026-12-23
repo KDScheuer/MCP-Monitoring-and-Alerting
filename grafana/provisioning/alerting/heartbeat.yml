@@ -1,6 +1,7 @@
-# The heartbeat: a rule that fires all the time while Prometheus answers, and is sent to Healthchecks.io
-# every few minutes (the route is at the top of messages.yml). Healthchecks.io emails you when the pings stop,
+# The heartbeat: a rule that fires all the time while Prometheus answers, and is sent to a push monitor in
+# Uptime Kuma every few minutes (the route is at the top of messages.yml). Kuma alerts when the pings stop,
 # which covers what no other alert can: Prometheus, Grafana, alerting or the whole grafana LXC being down.
+# Kuma runs on another LXC (uptimekuma, 192.168.0.152) on another node, so it still works when this one is gone.
 #
 # Unlike every other rule, "no answer" here is not KeepLast but OK: the rule goes quiet, the pings stop,
 # and the email follows. It has no severity label, so it must never reach the routes below its own.
