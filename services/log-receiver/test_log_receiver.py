@@ -320,6 +320,9 @@ class Syslog(unittest.TestCase):
         self.assertEqual(len(self.queue.waiting), 0)
 
 
+CUT = "connection closed before the answer could be read"
+
+
 class Receiving(unittest.TestCase):
     def setUp(self):
         self.loki, self.stats = FakeLoki(), Stats()
@@ -337,14 +340,24 @@ class Receiving(unittest.TestCase):
         self.loki.server.server_close()
 
     def upload(self, body, conn=None):
-        """POST the way systemd-journal-upload does: chunked, on a connection that stays open."""
+        """POST the way systemd-journal-upload does: chunked, on a connection that stays open.
+
+        The status, or CUT when the server answered and closed before the whole body was sent. It does that
+        on purpose when it refuses (403, 400), so the end of the body can meet a closed connection.
+        """
         if conn is None:
             conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
             self.addCleanup(conn.close)
-        conn.request("POST", "/upload", body=iter([body[i:i + 1000] for i in range(0, len(body), 1000)]),
-                     headers={"Content-Type": "application/vnd.fdo.journal"}, encode_chunked=True)
-        r = conn.getresponse()
-        r.read()
+        try:
+            conn.request("POST", "/upload", body=iter([body[i:i + 1000] for i in range(0, len(body), 1000)]),
+                         headers={"Content-Type": "application/vnd.fdo.journal"}, encode_chunked=True)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the answer may still be waiting to be read
+        try:
+            r = conn.getresponse()
+            r.read()
+        except (ConnectionResetError, http.client.RemoteDisconnected):
+            return CUT, conn
         return r.status, conn
 
     def test_stores_then_answers_ok_on_a_kept_open_connection(self):
@@ -408,13 +421,14 @@ class Receiving(unittest.TestCase):
         self.assertEqual(metrics.count("log_receiver_service_lines_total{"), 3)
 
     def test_not_the_export_format(self):
-        self.assertEqual(self.upload(b"MESSAGE\n" + struct.pack("<Q", 3) + b"abcX\n\n")[0], 400)
+        self.assertIn(self.upload(b"MESSAGE\n" + struct.pack("<Q", 3) + b"abcX\n\n")[0], (400, CUT))
+        self.assertEqual(self.loki.lines(), [])
 
     def test_only_allowed_addresses(self):
         self.server.shutdown()
         self.server.server_close()
         self.start(["192.168.0.0/24"])
-        self.assertEqual(self.upload(entry())[0], 403)
+        self.assertIn(self.upload(entry())[0], (403, CUT))
         self.assertEqual(self.loki.lines(), [])
 
     def test_health_and_metrics(self):
