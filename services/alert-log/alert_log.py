@@ -40,6 +40,10 @@ RANK = {"critical": 0, "warning": 2}
 LIMIT = 3500  # characters; ntfy turns longer messages into a file attachment
 CONFIDENCE = ("low", "medium", "high")
 NOTE_LIMIT, FINDING_LIMIT = 500, 2000  # characters per field, so a runaway model can't fill the summary
+# A finding's cause and fix show in the summary as their first sentence, at most this many characters.
+# The rest stays in the log. The nightly run starts a cause with this when it thinks nothing needs doing.
+SHORT, NOTHING = 200, "Probably nothing to do. "
+SENTENCE_END = re.compile(r"(?<=[.!?])\s")
 ACTION = re.compile(r"/alerts/(\d{1,18})/(handled|finding)")
 
 SCHEMA = """
@@ -170,6 +174,28 @@ def when(t, now, tz):
     return f"{d:%b} {d.day} {d:%H:%M}"
 
 
+def finding_line(text):
+    """The line under an alert with what the nightly run found, or "" if there's nothing to show."""
+    try:
+        finding = json.loads(text)
+    except ValueError:
+        return ""
+    if not isinstance(finding, dict):
+        return ""
+
+    def short(name):
+        value = " ".join(str(finding.get(name) or "").split())
+        start = len(NOTHING) if value.startswith(NOTHING) else 0  # keep the reason that follows it
+        value = value[:start] + SENTENCE_END.split(value[start:], maxsplit=1)[0]
+        return value if len(value) <= SHORT else value[:SHORT - 1].rstrip() + "…"
+
+    cause, fix = short("cause"), short("fix")
+    if not cause:
+        return ""
+    confidence = finding.get("confidence") if finding.get("confidence") in CONFIDENCE else "unknown"
+    return f"  Found ({confidence} confidence): {cause}" + (f" Fix: {fix}" if fix else "")
+
+
 def summary(rows, now, tz):
     """The morning message, as (title, text, priority), for the rows from Log.recent."""
     handled = {(r["source"], r["key"]) for r in rows if r.get("handled")}
@@ -195,7 +221,11 @@ def summary(rows, now, tz):
         else:
             detail = f"{when(last['started'], now, tz)} to {when(last['cleared'], now, tz)}"
         rank = RANK.get(last["severity"], 1)
-        items.append((rank, not last["active"], -last["started"], f"- {last['summary']} ({detail})", bool(last["active"])))
+        line = f"- {last['summary']} ({detail})"
+        if found := [r for r in times if r.get("finding")]:  # the newest finding for this alert
+            if extra := finding_line(max(found, key=lambda r: r.get("finding_at") or 0)["finding"]):
+                line += "\n" + extra
+        items.append((rank, not last["active"], -last["started"], line, bool(last["active"])))
     items.sort()
 
     urgent = sum(i[0] < 2 for i in items)

@@ -167,6 +167,50 @@ class Summary(unittest.TestCase):
         self.assertEqual(title, "Last 24 hours: 1 urgent (1 still active)")
         self.assertEqual(text, "Urgent:\n- node2 is down (still active since 07:00)\n\n1 marked handled, left out.")
 
+    def test_findings_show_under_their_alert(self):
+        log = Log(":memory:")
+        log.add_grafana(message(alert(fp="nas", severity="warning", text="NAS stopped sending logs", start=NOW - 5 * HOUR)), NOW - 5 * HOUR)
+        log.add_grafana(message(alert(fp="n", text="node2 is down", start=NOW - HOUR)), NOW - HOUR)
+        nas = next(r for r in log.recent(0, NOW) if r["key"] == "nas")
+        log.save_finding(nas["id"], {"cause": "Log Center sends\nto the wrong port. It has done so for weeks.",
+                                     "evidence": "Loki has 1 line", "fix": "Set the port to 1514! Then send a test.",
+                                     "confidence": "medium"}, NOW - 2 * HOUR)
+        _, text, _ = summary(log.recent(NOW - DAY, NOW), NOW, TZ)
+        self.assertEqual(text, "\n".join([
+            "Urgent:",
+            "- node2 is down (still active since 07:00)",
+            "",
+            "Warnings:",
+            "- NAS stopped sending logs (no news since 03:00)",
+            "  Found (medium confidence): Log Center sends to the wrong port. Fix: Set the port to 1514!",
+        ]))
+        self.assertNotIn("Loki has 1 line", text)  # the evidence, and each one's later sentences, stay in the log
+
+    def test_findings_are_short_and_the_newest_one_counts(self):
+        log = Log(":memory:")
+        log.add_grafana(message(alert(fp="h", start=NOW - 10 * HOUR)), NOW - 10 * HOUR)
+        log.add_grafana(message(alert("resolved", fp="h", start=NOW - 10 * HOUR, end=NOW - 9 * HOUR)), NOW - 9 * HOUR)
+        log.add_grafana(message(alert(fp="h", start=NOW - 3 * HOUR)), NOW - 3 * HOUR)
+        first, second = log.recent(0, NOW)
+        log.save_finding(first["id"], {"cause": "old", "fix": "", "confidence": "high"}, NOW - 8 * HOUR)
+        log.save_finding(second["id"], {"cause": "Probably nothing to do. " + "y" * 400 + ". More.", "fix": "", "confidence": "sure"}, NOW - HOUR)
+        _, text, _ = summary(log.recent(NOW - DAY, NOW), NOW, TZ)
+        found = text.splitlines()[2]
+        self.assertTrue(found.startswith("  Found (unknown confidence): Probably nothing to do. yyy"))
+        self.assertTrue(found.endswith("y…"))
+        self.assertNotIn("Fix:", found)
+        self.assertNotIn("old", text)
+        self.assertLess(len(found), 240)
+
+    def test_a_broken_finding_is_left_out(self):
+        log = Log(":memory:")
+        log.add_grafana(message(alert(start=NOW - HOUR)), NOW - HOUR)
+        [r] = log.recent(0, NOW)
+        for broken in ("not json", "[1, 2]", json.dumps({"fix": "no cause"})):
+            log.db.execute("UPDATE alerts SET finding = ? WHERE id = ?", (broken, r["id"]))
+            _, text, _ = summary(log.recent(NOW - DAY, NOW), NOW, TZ)
+            self.assertEqual(text, "Urgent:\n- Disk 3 is too hot (still active since 07:00)")
+
     def test_long_lists_are_cut(self):
         title, text, _ = self.make(*[(NOW - HOUR, alert(fp=str(i), text="x" * 100, severity="warning")) for i in range(60)])
         self.assertLessEqual(len(text), 3500)
