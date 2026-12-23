@@ -8,7 +8,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
 from alert_log import DAY, HOUR, Log, due, handler, parse_time, scheduler, summary
@@ -239,6 +239,51 @@ class Timing(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 scheduler(log, {"at": self.at, "keep_days": 90}, TZ, clock=lambda: start, sleep=sleep)
             self.assertEqual(log.get("last_summary"), wanted)
+
+    def test_a_sent_summary_pings_healthchecks(self):
+        import alert_log
+        sent, pinged = [], []
+        self.addCleanup(setattr, alert_log, "send", alert_log.send)
+        self.addCleanup(setattr, alert_log, "ping", alert_log.ping)
+        alert_log.ping = pinged.append
+
+        def sleep(_):
+            raise RuntimeError("stop")
+        for fails in (False, True):
+            def send(config, *message):
+                if fails:
+                    raise OSError("ntfy is down")
+                sent.append(message)
+            alert_log.send = send
+            log = Log(":memory:")
+            log.set("last_summary", "2026-12-20")
+            with self.assertRaises(RuntimeError):
+                scheduler(log, {"at": self.at, "keep_days": 90, "healthcheck_url": "https://hc.example/x"}, TZ,
+                          clock=lambda: NOW + 60, sleep=sleep)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(pinged, ["https://hc.example/x"])  # only after a summary that went out
+
+    def test_ping(self):
+        import alert_log
+        got = []
+
+        class Healthchecks(BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Healthchecks)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        alert_log.ping(f"http://127.0.0.1:{server.server_port}/ping/abc")
+        self.assertEqual(got, ["/ping/abc"])
+        alert_log.ping("")  # not set up: nothing happens
+        alert_log.ping("http://127.0.0.1:1/ping/abc")  # unreachable: printed, not raised
+        self.assertEqual(got, ["/ping/abc"])
 
 
 class Api(unittest.TestCase):

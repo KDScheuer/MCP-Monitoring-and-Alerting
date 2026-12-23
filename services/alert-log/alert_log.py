@@ -267,6 +267,15 @@ def send(config, title, text, priority):
     urllib.request.urlopen(request, timeout=15).close()
 
 
+def ping(url):
+    """Tell Healthchecks.io the summary went out. It emails you when a day passes without this."""
+    if url:
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, data=b""), timeout=15).close()
+        except OSError as e:  # a missed ping means an email later, not a lost summary
+            print(f"couldn't ping Healthchecks.io: {e}", flush=True)
+
+
 def morning(log, tz, now):
     return summary(log.recent(now - DAY, now), now, tz)
 
@@ -290,6 +299,7 @@ def scheduler(log, config, tz, clock=time.time, sleep=time.sleep):
                 send(config, *morning(log, tz, now))
                 log.set("last_summary", today)
                 print(f"sent the summary for {today}", flush=True)
+                ping(config.get("healthcheck_url"))
             except OSError as e:  # ntfy is down: try again in 5 minutes, all day if needed
                 print(f"couldn't send the summary: {e}", flush=True)
                 next_try = now + 300
@@ -422,6 +432,7 @@ def main():
         "keep_days": int(env.get("KEEP_DAYS", "90")),
         "ntfy_url": env["NTFY_URL"], "ntfy_token": env["NTFY_TOKEN"], "topic": env["NTFY_TOPIC"],
         "link": env.get("SUMMARY_LINK", ""),
+        "healthcheck_url": env.get("HEALTHCHECKS_SUMMARY_URL", ""),  # optional, from /etc/sre/alert-log.env
     }
     if sys.argv[1:2] == ["summary"]:
         message = morning(log, tz, time.time())
