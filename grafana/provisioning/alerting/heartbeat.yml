@@ -1,0 +1,40 @@
+# The heartbeat: a rule that fires all the time while Prometheus answers, and is sent to a push monitor in
+# Uptime Kuma every few minutes (the route is at the top of messages.yml). Kuma alerts when the pings stop,
+# which covers what no other alert can: Prometheus, Grafana, alerting or the whole grafana LXC being down.
+# Kuma runs on another LXC (uptimekuma, 192.168.0.152) on another node, so it still works when this one is gone.
+#
+# Unlike every other rule, "no answer" here is not KeepLast but OK: the rule goes quiet, the pings stop,
+# and the email follows. It has no severity label, so it must never reach the routes below its own.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: Heartbeat
+    folder: Homelab
+    interval: 1m
+    rules:
+      - uid: heartbeat
+        title: Heartbeat (always firing, on purpose)
+        condition: B
+        for: 0s
+        noDataState: OK
+        execErrState: OK
+        labels: {heartbeat: "true"}
+        annotations:
+          summary: 'Prometheus answers and has {{ $values.A.Value }} targets up'
+        data:
+          # Up targets scraped in the last 5 minutes: none means Prometheus answers but scrapes nothing
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: count(up == 1)
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0]}}]

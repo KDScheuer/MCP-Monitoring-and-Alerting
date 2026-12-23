@@ -1,7 +1,8 @@
 # Where alerts go, and what the messages look like.
 # Every alert goes into the alert log, which sends the 8am summary. Urgent ones also go straight to the phone.
 # NTFY_URL is set in the compose file. ALERTS_NTFY_TOKEN and ALERT_LOG_WRITE_TOKEN come from
-# /etc/sre/grafana.env, and can only send.
+# /etc/sre/grafana.env, and can only send. So does HEARTBEAT_PUSH_URL, the Uptime Kuma push URL for the heartbeat
+# (heartbeat.yml): it must be set, or Grafana stops at start ("heartbeat: required field 'url' is not specified").
 apiVersion: 1
 
 contactPoints:
@@ -30,6 +31,16 @@ contactPoints:
           httpMethod: POST
           authorization_scheme: Bearer
           authorization_credentials: $ALERT_LOG_WRITE_TOKEN
+  - orgId: 1
+    name: heartbeat
+    receivers:
+      - uid: heartbeat
+        type: webhook
+        # Only "still firing" is a ping. A resolved message would be one more ping just as things stop.
+        disableResolveMessage: true
+        settings:
+          url: $HEARTBEAT_PUSH_URL
+          httpMethod: POST
 
 policies:
   # Anything without a severity also ends up here, so a mistake in a rule is noisy instead of silent.
@@ -43,6 +54,13 @@ policies:
     repeat_interval: 5d
     # Checked from the top. Without `continue`, the first one that matches is the only one used.
     routes:
+      # The heartbeat (heartbeat.yml) goes to Uptime Kuma only, every 5 minutes while it fires (about 6 in practice).
+      # It has to stay first: it has no severity, so any route below would send it to the phone.
+      - receiver: heartbeat
+        object_matchers: [[heartbeat, '=', 'true']]
+        group_wait: 0s
+        group_interval: 1m
+        repeat_interval: 5m
       # Warnings only go into the log, and reach you in the 8am summary
       # One message per alert ('...' means every label), sent quickly. Active ones are sent again
       # every hour, so the log catches up if it was down when they started.
