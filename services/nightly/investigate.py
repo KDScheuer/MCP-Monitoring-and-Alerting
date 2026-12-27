@@ -26,12 +26,14 @@ import json
 import os
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 import anthropic
 
 import triage
 
 MODEL = "claude-haiku-5-5"
+BOISE = ZoneInfo("America/Boise")
 EFFORT = "medium"  # Haiku 5.5's default, set here so it's plain what the run uses
 MAX_TURNS = 10  # requests per case
 MAX_PROMPT = 80_000  # tokens in one request. Haiku 5.5 costs 5 times as much over 100K.
@@ -44,6 +46,9 @@ FINDING_LIMIT = 2000  # the alert log's limit for each part of a finding
 # are 1.25 times the input price, cache reads 0.1 times.
 PRICE = {"input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01}
 
+# The "what's normal here" part is checked facts about this homelab (Proxmox jobs.cfg and pct config, Dec 27).
+# Update it when they change: without them the model took weekly backups for a stopped job, a NAS that logs only on
+# events for broken sending, and cloudflared's address for an unknown attacker.
 SYSTEM = """\
 You look into one case from a homelab's nightly check, and write down what's going on.
 
@@ -58,6 +63,28 @@ host, service_name, level, container (Docker only) and source. The metric log_re
 problem lines by host, exported_service (the program) and kind.
 - The alert log: recent alerts and anything already written on them.
 - Proxmox: guests and recent tasks, with the log of failed ones.
+
+What's normal here, so don't report it as a problem:
+- Logs and metrics are in UTC. The homelab and its owner are in Boise (America/Boise, UTC-7), and its schedules run \
+on Boise time.
+- Backups: Proxmox backs up every guest once a week, on Sundays at 00:00 Boise (07:00 UTC), and to an offsite store \
+on the first Saturday of each month. So the newest backup is normally up to 7 days old, and a guest made after \
+Sunday's run has none until the next Sunday. Only a missed Sunday, or a failed backup task, is a problem.
+- The NAS sends syslog only when DSM records an event (a sign-in, a shared folder opened, an update), so days with \
+no NAS line are normal. Its health (RAID, disks, temperature, space) is watched over SNMP.
+- A log line's host label is the machine that sent it. Addresses inside the message text are part of the message, \
+not the sender.
+- The public websites come in through the Cloudflare Tunnel, so their web servers see every internet visitor as \
+192.168.0.146 (cloudflared); the visitor's own address, if logged, is in X-Forwarded-For. Bots probing for files \
+that don't exist (.env, .git/config, wp-login.php) are normal internet noise, harmless unless one gets a 200. \
+LAN hostnames go through Traefik (192.168.0.120).
+- Updates are run by hand with scripts that restart containers and reboot LXCs one after another, so restarts \
+across many LXCs within an hour are planned. Many machines failing in the same few minutes is usually one event \
+(the internet or the router dropping), not separate problems.
+- Addresses: Proxmox nodes node1-3 192.168.0.101-103, the NAS 192.168.0.201. LXCs: traefik .120, jellyfin .128, \
+adguard .129 (DNS), tailscale .131, vaultwarden .140, immich .141, mealie .142, homepage .143, tdarr .145, \
+cloudflared .146, moonlightweb .147, qbittorrent .149, offsites .150, ntfy .151, uptimekuma .152, moonlightapi .153, \
+diun .154, meals .155, portfolio .156, blog .157, grafana .158, sre-bot .159, workout .160, MCP .161, gitea .162.
 
 Find the cause, not just the symptom: compare with earlier days, read the log lines around the errors, check the \
 host or guest. Ask for small answers (a short time range, a narrow query, a limit) so you don't run out of room. \
@@ -223,12 +250,18 @@ def answer_of(response):
     return data
 
 
+def when(today):
+    """'Sunday 2026-12-27 11:00 UTC, 04:00 in Boise' for '2026-12-27 11:00': the weekday matters for weekly jobs."""
+    utc = datetime.datetime.strptime(today, "%Y-%m-%d %H:%M").replace(tzinfo=datetime.UTC)
+    return f"{utc:%A %Y-%m-%d %H:%M} UTC, {utc.astimezone(BOISE):%H:%M} in Boise"
+
+
 async def investigate(client, gateway, tools, case, spend, today):
     """Look into one case. Returns what happened: a finding, or why there isn't one."""
     outcome = {"id": case["id"], "kind": case["kind"], "summary": case["summary"], "finding": None,
                "turns": 0, "tool_calls": 0, "cost": 0.0}
     allowed = {t["name"] for t in tools}
-    messages = [{"role": "user", "content": f"Today is {today} (UTC). Look into this case from tonight's check:\n"
+    messages = [{"role": "user", "content": f"It is {when(today)}. Look into this case from tonight's check:\n"
                                             + json.dumps(case, indent=1)}]
     for turn in range(1, MAX_TURNS + 1):
         if spend.left <= 0:

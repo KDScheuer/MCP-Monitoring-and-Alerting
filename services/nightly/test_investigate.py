@@ -38,6 +38,12 @@ def answer(finding=FINDING, **kw):
                  stop="end_turn", **kw)
 
 
+class When(unittest.TestCase):
+    def test_weekday_and_boise_time(self):
+        self.assertEqual(investigate.when("2026-12-27 11:00"), "Sunday 2026-12-27 11:00 UTC, 04:00 in Boise")
+        self.assertEqual(investigate.when("2026-07-05 11:00"), "Sunday 2026-07-05 11:00 UTC, 05:00 in Boise")  # summer time
+
+
 class Claude:
     """Gives the replies in order and keeps every request. A reply can be an exception to raise."""
 
@@ -142,7 +148,7 @@ class Night(unittest.TestCase):
         self.assertEqual([t["name"] for t in claude.requests[0]["tools"]], ["grafana_query_loki_logs", "proxmox_recent_tasks"])
         self.assertEqual(claude.requests[0]["tools"], claude.requests[1]["tools"])
         self.assertEqual(claude.requests[0]["system"], claude.requests[1]["system"])
-        self.assertIn("Today is", claude.requests[0]["messages"][0]["content"])
+        self.assertIn(" UTC, ", claude.requests[0]["messages"][0]["content"])
 
     def test_an_alert_finding_is_saved_on_the_alert_by_this_code(self):
         long = dict(FINDING, worth_attention=False, evidence="e" * 3000)
