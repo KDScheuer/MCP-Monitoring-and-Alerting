@@ -22,6 +22,12 @@ regex = '''hc-ping\.com/[A-Za-z0-9_-]{16,}'''
 keywords = ["hc-ping.com"]
 
 [[rules]]
+id = "uptime-kuma-push-url"
+description = "Uptime Kuma push URL (anyone holding it can fake a heartbeat)"
+regex = '''/api/push/[A-Za-z0-9]{8,}'''
+keywords = ["/api/push/"]
+
+[[rules]]
 id = "ntfy-token"
 description = "ntfy access token"
 regex = '''\btk_[a-z0-9]{29}\b'''
