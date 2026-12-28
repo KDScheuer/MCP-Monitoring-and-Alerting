@@ -62,6 +62,20 @@ scrape_configs:
       - target_label: __address__
         replacement: snmp-exporter:9116
 
+  # The offsite storage VPS (node_exporter), rented outside the house. Its public address stays out of this
+  # public repo: it's in /etc/sre/prometheus/targets/vps.yml on the LXC. Its firewall only lets the home IP reach
+  # port 9100, so if the ISP changes that IP the VPS looks down. Once a minute, since it's over the internet.
+  - job_name: vps
+    scrape_interval: 60s
+    file_sd_configs:
+      - files:
+          - /etc/prometheus-secrets/targets/vps.yml
+    relabel_configs:
+      - target_label: service
+        replacement: vps
+      - target_label: instance
+        replacement: vps
+
   # Uptime Kuma: up/down, response time and certificate expiry for everything it monitors.
   # It needs an API key, kept in /etc/sre/prometheus/uptimekuma_key on the LXC. The username is ignored.
   - job_name: uptimekuma

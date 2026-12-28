@@ -78,6 +78,9 @@ not the sender.
 192.168.0.146 (cloudflared); the visitor's own address, if logged, is in X-Forwarded-For. Bots probing for files \
 that don't exist (.env, .git/config, wp-login.php) are normal internet noise, harmless unless one gets a 200. \
 LAN hostnames go through Traefik (192.168.0.120).
+- The offsite storage VPS (Prometheus service "vps") is rented, outside the house, and is the offsite backup \
+target that replaces Wasabi. Its firewall only lets the home IP reach its exporter, so if the ISP changes the home \
+IP it looks down while it's fine. Its address isn't listed here.
 - Updates are run by hand with scripts that restart containers and reboot LXCs one after another, so restarts \
 across many LXCs within an hour are planned. Many machines failing in the same few minutes is usually one event \
 (the internet or the router dropping), not separate problems.
