@@ -131,7 +131,8 @@ groups:
             model:
               refId: A
               instant: true
-              expr: min by (service, instance) (up)
+              # The offsite VPS has its own rule (below), with what to check
+              expr: min by (service, instance) (up{service!="vps"})
           - refId: B
             datasourceUid: __expr__
             model:
@@ -139,6 +140,61 @@ groups:
               type: threshold
               expression: A
               conditions: [{evaluator: {type: lt, params: [1]}}]
+
+      # The offsite storage VPS, rented outside the house. Its firewall only lets the home IP reach the
+      # exporter, so a new home IP from the ISP looks exactly like the VPS being down.
+      - uid: vps-down
+        title: Offsite VPS unreachable
+        condition: B
+        for: 10m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: VPS}
+        annotations:
+          summary: 'No metrics from the offsite VPS'
+          description: 'Its disk and health can''t be seen until it answers. If the home IP changed, allow the new one to port 9100 in the VPS firewall. Otherwise check the VPS at the provider.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: min(up{service="vps"})
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1]}}]
+
+      # Its disks: / holds the offsite copies, /boot the kernels. At 95% on / it becomes urgent (urgent.yml).
+      - uid: vps-disk-full
+        title: Offsite VPS disk nearly full
+        condition: B
+        for: 15m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: warning, area: VPS}
+        annotations:
+          summary: 'The offsite VPS''s {{ $labels.mountpoint }} is {{ humanizePercentage $values.A.Value }} full'
+          description: 'Delete old offsite copies or get more space before it reaches 95% and backups to it start failing.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max by (mountpoint) (1 - node_filesystem_avail_bytes{service="vps",fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{service="vps",fstype!~"tmpfs|overlay"})
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0.85]}, unloadEvaluator: {type: lt, params: [0.83]}}]
 
       # A machine that stopped sending logs. Even quiet machines log something every few hours (timers,
       # cron), so 6 hours of nothing means its sender or the network is broken. max_over_time keeps the

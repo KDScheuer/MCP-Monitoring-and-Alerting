@@ -193,6 +193,33 @@ groups:
               expression: A
               conditions: [{evaluator: {type: gt, params: [0.85]}, unloadEvaluator: {type: lt, params: [0.83]}}]
 
+      # The offsite copies are the last line of defence: a full or read-only disk there means backups to it fail.
+      - uid: vps-disk-critical
+        title: Offsite VPS disk full or read-only
+        condition: B
+        for: 5m
+        noDataState: KeepLast
+        execErrState: KeepLast
+        labels: {severity: critical, area: VPS}
+        annotations:
+          summary: 'Backups to the offsite VPS will fail'
+          description: 'Its disk is over 95% full, or has gone read-only (usually a disk error). Free space, or check the disk at the provider.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: max((1 - node_filesystem_avail_bytes{service="vps",mountpoint="/"} / node_filesystem_size_bytes{service="vps",mountpoint="/"} > bool 0.95) + node_filesystem_readonly{service="vps",mountpoint="/"})
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: gt, params: [0]}}]
+
       # The cluster's own view. Uptime Kuma checks the nodes too, but it can't send anything if the node it runs on goes down.
       - uid: node-down
         title: Proxmox node down
