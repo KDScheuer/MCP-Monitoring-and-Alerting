@@ -3,6 +3,7 @@
 #
 # In every rule, A is the question asked and B is the limit. C, if there is one, is only for the message text.
 # KeepLast means "no answer" changes nothing: it's neither a problem nor a recovery.
+# The one exception is prometheus-unreachable, the last rule here: it exists to notice that silence.
 # Deleting a rule here doesn't remove it from Grafana. Its uid also has to go under deleteRules.
 apiVersion: 1
 
@@ -176,7 +177,7 @@ groups:
         labels: {severity: critical, area: NAS}
         annotations:
           summary: 'The NAS is nearly full'
-          description: 'Volume 1 is {{ humanizePercentage $values.A.Value }} full. Every LXC runs from it, so they stop working if it fills up.'
+          description: 'Volume 1 is {{ with $values.A }}{{ humanizePercentage .Value }}{{ else }}nearly{{ end }} full. Every LXC runs from it, so they stop working if it fills up.'
         data:
           - refId: A
             datasourceUid: prometheus
@@ -239,6 +240,36 @@ groups:
               refId: A
               instant: true
               expr: max by (node) (label_replace(pve_up{id=~"node/.*"}, "node", "$1", "id", "node/(.*)"))
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: threshold
+              expression: A
+              conditions: [{evaluator: {type: lt, params: [1]}}]
+
+      # Prometheus not answering. Every other rule ignores errors (KeepLast), so without this one a stopped Prometheus
+      # means silence: on Dec 23 it was down for 2 hours and nothing was sent. Grafana sends this one itself, so
+      # it still works then. A query error or no data counts as down. 5 minutes, since a restart takes seconds.
+      # It can't cover Grafana or the whole LXC being down: then nothing here is running to send it.
+      - uid: prometheus-unreachable
+        title: Prometheus not answering
+        condition: B
+        for: 5m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels: {severity: critical, area: Monitoring}
+        annotations:
+          summary: 'Prometheus isn''t answering, so the other alerts can''t fire'
+          description: 'On the grafana LXC, docker ps -a shows whether the prometheus container stopped. docker start prometheus brings it back.'
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 600, to: 0}
+            model:
+              refId: A
+              instant: true
+              expr: up{service="prometheus"}
           - refId: B
             datasourceUid: __expr__
             model:
