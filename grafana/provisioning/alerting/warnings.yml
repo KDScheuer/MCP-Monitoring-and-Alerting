@@ -18,7 +18,7 @@ groups:
         labels: {severity: warning, area: Backups}
         annotations:
           summary: '{{ $labels.name }} has no good backup from the last 8 days'
-          description: '{{ if gt $values.A.Value 1000.0 }}It has never been backed up.{{ else }}The last good one was {{ printf "%.0f" $values.A.Value }} days ago.{{ end }}'
+          description: '{{ with $values.A }}{{ if gt .Value 1000.0 }}It has never been backed up.{{ else }}The last good one was {{ printf "%.0f" .Value }} days ago.{{ end }}{{ end }}'
         data:
           - refId: A
             datasourceUid: prometheus
@@ -97,7 +97,7 @@ groups:
         labels: {severity: warning, area: Proxmox}
         annotations:
           summary: '{{ $labels.name }} is nearly out of memory'
-          description: 'It''s using {{ humanizePercentage $values.A.Value }} of its memory.'
+          description: 'It''s using {{ with $values.A }}{{ humanizePercentage .Value }}{{ else }}most{{ end }} of its memory.'
         data:
           - refId: A
             datasourceUid: prometheus
@@ -178,7 +178,7 @@ groups:
         execErrState: KeepLast
         labels: {severity: warning, area: VPS}
         annotations:
-          summary: 'The offsite VPS''s {{ $labels.mountpoint }} is {{ humanizePercentage $values.A.Value }} full'
+          summary: 'The offsite VPS''s {{ $labels.mountpoint }} is {{ with $values.A }}{{ humanizePercentage .Value }}{{ else }}nearly{{ end }} full'
           description: 'Delete old offsite copies or get more space before it reaches 95% and backups to it start failing.'
         data:
           - refId: A
