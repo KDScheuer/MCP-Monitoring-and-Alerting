@@ -2,11 +2,15 @@
 # Start it with:  cd /opt/sre-bot/compose/grafana && docker compose up -d
 name: monitoring
 
+# Every service has dns_search: . so a short name like prometheus or alert-log only means a container here.
+# Without it, the LXC's search domain (kscheuer.com) is tried next, and AdGuard answers any *.kscheuer.com
+# with Traefik's address: a stopped container's name would lead to Traefik, along with any token sent to it.
 services:
   prometheus:
     image: prom/prometheus:v3.17.0
     container_name: prometheus
     restart: unless-stopped
+    dns_search: .
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -32,6 +36,7 @@ services:
     image: grafana/grafana:13.4.0
     container_name: grafana
     restart: unless-stopped
+    dns_search: .
     depends_on:
       prometheus:
         condition: service_healthy
@@ -66,6 +71,7 @@ services:
     image: prompve/prometheus-pve-exporter:3.12.0
     container_name: pve-exporter
     restart: unless-stopped
+    dns_search: .
     env_file: /etc/sre/pve.env
     environment:
       # Check the nodes' certificates against the cluster's own CA
@@ -84,6 +90,7 @@ services:
     image: prom/snmp-exporter:v0.31.0
     container_name: snmp-exporter
     restart: unless-stopped
+    dns_search: .
     env_file: /etc/sre/snmp.env
     command:
       # The first file ships with the image and knows what Synology's readings mean
@@ -98,6 +105,7 @@ services:
     image: python:3.14.11-alpine
     container_name: proxmox-checks
     restart: unless-stopped
+    dns_search: .
     command: [python, -B, /app/proxmox_checks.py]
     user: "65534:65534"
     # The same read-only Proxmox login as pve-exporter
@@ -130,6 +138,7 @@ services:
     image: python:3.14.11-alpine
     container_name: alert-log
     restart: unless-stopped
+    dns_search: .
     command: [python, -B, /app/alert_log.py]
     user: "65534:65534"
     env_file: /etc/sre/alert-log.env
@@ -166,6 +175,7 @@ services:
     image: grafana/loki:3.7.11
     container_name: loki
     restart: unless-stopped
+    dns_search: .
     command: [-config.file=/etc/loki/loki.yml]
     volumes:
       - ../../logging/loki:/etc/loki:ro
@@ -180,6 +190,7 @@ services:
     image: python:3.14.11-alpine
     container_name: log-receiver
     restart: unless-stopped
+    dns_search: .
     command: [python, -B, /app/log_receiver.py]
     user: "65534:65534"
     environment:

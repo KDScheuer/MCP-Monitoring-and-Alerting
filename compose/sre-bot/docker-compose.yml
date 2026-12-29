@@ -3,12 +3,16 @@
 # them only through it, with its keys, limits and allow lists.
 name: sre-bot
 
+# Every service has dns_search: . so a short name like prometheus or alert-log only means a container here.
+# Without it, the LXC's search domain (kscheuer.com) is tried next, and AdGuard answers any *.kscheuer.com
+# with Traefik's address: a stopped container's name would lead to Traefik, along with any token sent to it.
 services:
   # agentgateway: one MCP address for every client, in front of every MCP server. Config: mcp/gateway.
   gateway:
     image: cr.agentgateway.dev/agentgateway:v1.8.1
     container_name: gateway
     restart: unless-stopped
+    dns_search: .
     command: [-f, /etc/agentgateway/config.yaml]
     # SESSION_KEY: encrypts MCP session IDs. The gateway can't write a generated one into its read-only config.
     env_file: /etc/sre/gateway.env
@@ -37,6 +41,7 @@ services:
     image: grafana/mcp-grafana:2.10.0
     container_name: mcp-grafana
     restart: unless-stopped
+    dns_search: .
     # The image's own entrypoint adds --transport sse, so the whole command is set here
     entrypoint: [/app/mcp-grafana]
     command:
@@ -68,6 +73,7 @@ services:
     image: sre-bot/mcp-alerts
     container_name: mcp-alerts
     restart: unless-stopped
+    dns_search: .
     command: [python, -B, /app/mcp_alerts.py]
     # ALERT_LOG_READ_TOKEN and ALERT_LOG_UPDATE_TOKEN, the alert log's tokens for reading and for marking
     # handled or saving findings; neither can add or delete alerts. SERVER_TOKEN, which callers must send:
@@ -95,6 +101,7 @@ services:
     image: sre-bot/mcp-proxmox
     container_name: mcp-proxmox
     restart: unless-stopped
+    dns_search: .
     command: [python, -B, /app/mcp_proxmox.py]
     # PVE_TOKEN_ID and PVE_TOKEN_SECRET: the token sre-bot@pve!mcp, with the PVEAuditor role, so Proxmox
     # refuses any change. SERVER_TOKEN, which callers must send: only the gateway has it.
@@ -132,6 +139,7 @@ services:
     build: ../../mcp/image
     image: sre-bot/nightly
     scale: 0
+    dns_search: .
     command: [python, -B, /app/investigate.py]
     # GATEWAY_KEY: the gateway's sre-bot key, alone here, so this job never sees the claude-code key.
     # ANTHROPIC_API_KEY: the sre-bot workspace's key, with $5 of credit and auto-reload off.
